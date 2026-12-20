@@ -350,6 +350,53 @@ class WebApiTests(unittest.TestCase):
         items = self.get('/api/recent')['result']['items']
         self.assertFalse(any(x['path'] == copy for x in items))   # 上傳副本不記到最近開過
 
+    def upload(self, name, src):
+        with open(src, 'rb') as f:
+            req = urllib.request.Request(self.base + '/api/upload', data=f.read(), method='POST',
+                                         headers={'X-Toolbox-Request': '1', 'X-Filename': name})
+        with urllib.request.urlopen(req) as r:
+            return json.loads(r.read().decode('utf-8'))['result']['path']
+
+    def test_6_new_upload_survives_previous_cleanup(self):
+        # 前一個檔案載入後的清理拖到新檔上傳完才跑：還沒開啟的新檔不能被刪
+        web, tidy = self.web, self.web.tidy_after_open
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+        def late_tidy(path):
+            web.tidy_after_open = tidy                        # 只攔第一次
+            entered.set()
+            release.wait(10)
+            tidy(path)
+            finished.set()
+        web.tidy_after_open = late_tidy
+        try:
+            self.open_wait(FIX['hlkx'])
+            self.assertTrue(entered.wait(10))
+            new = self.upload('next.wtl', FIX['wtl'])
+            release.set()
+            self.assertTrue(finished.wait(10))
+        finally:
+            release.set()
+            web.tidy_after_open = tidy
+        self.assertTrue(os.path.isfile(new))
+        self.assertEqual(self.open_wait(new)['path'], new)
+        self.open_wait(FIX['hlkx'])
+        for _ in range(100):                                  # 開過之後換檔，照舊刪掉
+            if not os.path.exists(new):
+                break
+            time.sleep(0.05)
+        self.assertFalse(os.path.exists(new))
+
+        left = self.upload('left.wtl', FIX['wtl'])            # 一直沒開：過了保留時間就清掉
+        web.sweep_uploads()
+        self.assertTrue(os.path.isfile(left))
+        keep_sec, web.UPLOAD_KEEP_SEC = web.UPLOAD_KEEP_SEC, 0
+        try:
+            web.sweep_uploads()
+        finally:
+            web.UPLOAD_KEEP_SEC = keep_sec
+        self.assertFalse(os.path.exists(left))
+
 
 if __name__ == '__main__':
     unittest.main()

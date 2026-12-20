@@ -31,9 +31,11 @@
 - 全選勾選框會跟著目前清單更新；篩選後沒有資料時會說明是哪個條件造成的。
 - `Launch-HLK.ps1` 錯字修正；README 補上 `--cli-export-all-logs`。
 - 由 Hub 啟動時，自動檢查更新不再回傳 403，瀏覽器主控台不再出現錯誤訊息。
+- 修正在部分 Windows 電腦上，連線偶爾被重設（WinError 10054）而讓請求失敗的問題。
+- 修正前一個檔案還在載入時又拖進新檔，新檔可能被誤刪而顯示「檔案不存在」的問題。
 
 ### 其他
-- 新增 `tests/test_hlk.py`（16 個測試，`py -3 -m unittest discover -s tests`）。
+- 新增 `tests/test_hlk.py`（17 個測試，`py -3 -m unittest discover -s tests`）。
 - 新 API：`/api/recent`、`/api/cache/clear`、`/api/export/cancel`；`/api/browse?dirs=1` 只列資料夾。
 
 ## v1.2.11 (2026-11-15)

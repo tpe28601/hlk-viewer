@@ -60,11 +60,13 @@ VERSION = '1.3.0'
 TOOL_ID = 'hlk-viewer'
 DEFAULT_PORT = 8780
 MAX_PORT_SCAN = 20
+CLOSE_DRAIN_SEC = 0.5                      # 關連線前最多等用戶端這麼久（通常立刻結束）
 MAX_BODY = 1 * 1024 * 1024
 HLK_EXTS = ('.hlk', '.hlkx', '.hlkp')
 OPEN_EXTS = HLK_EXTS + ('.wtl',)        # 開檔/上傳/瀏覽接受副檔名（.wtl＝單檔預覽模式）
 UPLOAD_MAX = 4 * 1024 * 1024 * 1024        # /api/upload 單檔上限（拖曳上傳, loopback 大檔也夠用）
 WTL_PREVIEW_MAX = 512 * 1024 * 1024        # /api/wtl 轉換上限: 整份讀入記憶體, 過大改請用 GUI
+UPLOAD_KEEP_SEC = 60                       # 上傳完還沒開啟的檔案，這段時間內不清
 BROWSE_CAP = 2000                          # /api/browse 每個清單的項目上限
 UI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ui')
 UI_FILES = {'/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js',
@@ -86,6 +88,8 @@ LOAD = {'state': 'idle', 'error': '', 'path': '', 'failed': None}   # idle|loadi
 #   failed: 最近一次開檔失敗 {path, message, seq}；失敗時保留原本開著的檔案（state 回到原狀態）
 LOAD_SEQ = [0]                         # 開檔次數（前端用來分辨這次失敗是不是新的）
 RECENT_LOCK = threading.Lock()
+PENDING_LOCK = threading.Lock()
+PENDING_UPLOADS = {}                   # 上傳完還沒開啟的檔案 {normcase 路徑: 完成時間 (monotonic)}
 EXPORT_CANCEL = threading.Event()
 EXPORT = {'state': 'idle'}             # idle|running|done|error (+ job fields)
 EXPORT_DIR = None                      # directory of the current/last export job
@@ -109,15 +113,43 @@ def is_upload(path):
     return os.path.normcase(os.path.dirname(os.path.abspath(path))) == os.path.normcase(os.path.abspath(d))
 
 
+def _upload_key(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+def mark_upload(path, pending):
+    with PENDING_LOCK:
+        if pending:
+            PENDING_UPLOADS[_upload_key(path)] = time.monotonic()
+        else:
+            PENDING_UPLOADS.pop(_upload_key(path), None)
+
+
+def _pending_uploads():
+    """還在保留時間內的待開啟上傳檔；過期的順便移除。"""
+    now = time.monotonic()
+    with PENDING_LOCK:
+        for k in [k for k, t in PENDING_UPLOADS.items() if now - t >= UPLOAD_KEEP_SEC]:
+            del PENDING_UPLOADS[k]
+        return set(PENDING_UPLOADS)
+
+
 def sweep_uploads(keep=None, parts=False):
     """清除拖曳上傳暫存檔（開機清上次殘留、換檔時清舊的、優雅關閉時清本輪）。
-    keep: 不刪的路徑（目前開著或正在上傳的）。使用中刪不掉就跳過。回傳釋放位元組。"""
+    keep: 不刪的路徑（目前開著或正在上傳的）。使用中刪不掉就跳過。回傳釋放位元組。
+    執行中清理（parts=False）另外保留：開著／載入中的檔案、剛上傳還沒開啟的檔案。"""
     d = uploads_dir()
     if not d or not os.path.isdir(d):
         return 0
-    keep = set(os.path.normcase(os.path.abspath(k)) for k in (keep or ()) if k)
+    names = os.listdir(d)                    # 先列檔再取保留名單：列到的上傳檔一定已登記
+    keep = set(_upload_key(k) for k in (keep or ()) if k)
+    if not parts:
+        keep |= _pending_uploads()
+        cur = _current_path()
+        if cur:
+            keep.add(_upload_key(cur))
     freed = 0
-    for fn in os.listdir(d):
+    for fn in names:
         fp = os.path.join(d, fn)
         if os.path.normcase(os.path.abspath(fp)) in keep or (fn.endswith('.part') and not parts):
             continue
@@ -348,6 +380,23 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):      # keep stdout clean (READY contract)
         pass
 
+    def finish(self):
+        # 送完回應馬上關連線，有些電腦上用戶端會被重設（WinError 10054）。
+        # 先讀掉剩下的資料（含沒讀完的 body），等用戶端自己關閉或逾時，再由伺服器關。
+        # 不能先 shutdown(SHUT_WR)：實測先送 FIN 一樣會被重設。
+        super().finish()
+        try:
+            deadline = time.monotonic() + CLOSE_DRAIN_SEC
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self.connection.settimeout(left)
+                if not self.connection.recv(65536):
+                    break
+        except OSError:
+            pass                             # 逾時或用戶端已斷線
+
     # ---------------- helpers
     def _base_headers(self, status=200, ctype='application/json; charset=utf-8'):
         self.send_response(status)
@@ -355,6 +404,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
         self.send_header('Cache-Control', 'no-store')
+        if self.close_connection:            # 告訴用戶端別再沿用這條連線
+            self.send_header('Connection', 'close')
         return self
 
     def _frame_ancestors(self, extra_csp=''):
@@ -646,6 +697,7 @@ class Handler(BaseHTTPRequestHandler):
                 PKG = None
                 WTL = {'path': path, 'name': os.path.basename(path), 'size': size}
                 LOAD.update(state='ready', error='', path=path, failed=None)
+            mark_upload(path, False)
             if old is not None:
                 close_pkg_later(old)
             remember_recent(path)
@@ -657,6 +709,7 @@ class Handler(BaseHTTPRequestHandler):
             prev = LOAD['path'] if LOAD['state'] == 'ready' else ''
             # 原本開著的檔案（含 .wtl 單檔）在新檔載入成功前都保留；失敗就回到原狀態
             LOAD.update(state='loading', error='', path=path, failed=None)
+        mark_upload(path, False)
         threading.Thread(target=loader_thread, args=(path, prev), daemon=True).start()
         return self._send_json({'ok': True, 'result': {'state': 'loading'}})
 
@@ -952,8 +1005,10 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
                 return self._send_err('PARTIAL', '上傳中斷（%d/%d bytes）' % (got, length), 400)
+            mark_upload(dest, True)           # 改名前先登記，別讓清理搶先刪掉
             os.replace(part, dest)
         except OSError as exc:
+            mark_upload(dest, False)
             try:
                 os.remove(part)
             except OSError:
