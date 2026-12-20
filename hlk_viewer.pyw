@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""HLK 側項檢視 / Log 匯出工具 (GUI 主程式)
+"""HLK 測試項檢視 / Log 匯出工具 (GUI 主程式)
 
 用法:
     hlk_viewer.pyw [檔案.hlkx|檔案.wtl]              啟動 GUI（可直接帶檔; .wtl 轉單頁 .htm）
-    hlk_viewer.pyw --cli-export-all <hlkx> <輸出資料夾>   全部 log 匯出成 HTML（無視窗）
+    hlk_viewer.pyw --cli-export-all <hlkx> <輸出資料夾>   改由 hlk_cli.py 處理（不需要 Tkinter）
 """
 
 import os
@@ -16,6 +16,12 @@ import webbrowser
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+if __name__ == '__main__' and len(sys.argv) > 1 and sys.argv[1] in ('--cli-export-all', '--cli-export-all-logs'):
+    # 命令列匯出不載入 Tkinter（沒裝 Tkinter 的 Python 也能用）
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import hlk_cli
+    sys.exit(hlk_cli.main())
 
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
@@ -40,7 +46,7 @@ class ExportDialog(tk.Toplevel):
     def __init__(self, master, pkg, only_test=None, te_mode=True):
         super().__init__(master)
         self.pkg = pkg
-        self.te_mode = te_mode      # True: 只列每個側項 Run Test 的 Te.wtl（檔名=側項名稱）
+        self.te_mode = te_mode      # True: 只列每個測試項 Run Test 的 Te.wtl（檔名=測試項名稱）
         self.title('選擇要匯出的 Log（Run Test 的 Te.wtl → .htm）' if te_mode
                    else '選擇要匯出的 Log（所有類型 → HTML）')
         self.geometry('1000x640')
@@ -61,8 +67,8 @@ class ExportDialog(tk.Toplevel):
         bar.pack(fill='x')
         presets = [('全選', lambda: self._set_all(True)),
                    ('取消全選', lambda: self._set_all(False)),
-                   ('只選 FAIL 側項', lambda: self._preset(lambda t: t['rstatus'] == 2)),
-                   ('只選 PASS 側項', lambda: self._preset(lambda t: t['rstatus'] == 1))]
+                   ('只選 FAIL 測試項', lambda: self._preset(lambda t: t['rstatus'] == 2)),
+                   ('只選 PASS 測試項', lambda: self._preset(lambda t: t['rstatus'] == 1))]
         if not te_mode:
             presets.append(('只選 .wtl / .html',
                             lambda: self._preset(lambda t: True, ext_only=('.wtl', '.html'))))
@@ -74,7 +80,7 @@ class ExportDialog(tk.Toplevel):
         wrap.pack(fill='both', expand=True, pady=4)
         cols = ('status', 'machine', 'task', 'size') if te_mode else ('task', 'size', 'type')
         self.tree = ttk.Treeview(wrap, columns=cols, selectmode='browse')
-        self.tree.heading('#0', text='側項（核取＝匯出 Run Test 的 Te.wtl，輸出檔名＝側項名稱.htm）'
+        self.tree.heading('#0', text='測試項（核取＝匯出 Run Test 的 Te.wtl，輸出檔名＝測試項名稱.htm）'
                           if te_mode else '測試項目 / Log（點擊核取方塊選取）')
         for cid, txt, w in (('status', '結果', 70), ('machine', '測試機器', 150),
                             ('task', '所屬任務/階段', 200), ('size', '大小', 80),
@@ -129,12 +135,12 @@ class ExportDialog(tk.Toplevel):
                         self._toggle(lid, True)
             rows_added += 1
         if not rows_added:
-            self.tree.insert('', 'end', text='（沒有含 Run Test Te.wtl 的側項）' if te_mode
-                             else '（沒有已執行的測試側項）')
+            self.tree.insert('', 'end', text='（沒有含 Run Test Te.wtl 的測試項）' if te_mode
+                             else '（沒有已執行的測試項）')
 
     @staticmethod
     def _pick_te(t):
-        """取該側項 Run Test 任務的 Te.wtl；沒有則退回任何名為 Te.wtl 的 log。"""
+        """取該測試項 Run Test 任務的 Te.wtl；沒有則退回任何名為 Te.wtl 的 log。"""
         cands = [l for l in t['logs'] if l['name'].lower() == 'te.wtl']
         for l in cands:
             if l['task'] == 'Run Test':
@@ -216,8 +222,13 @@ class ExportDialog(tk.Toplevel):
         if not items:
             messagebox.showinfo('匯出', '請先勾選要匯出的 log', parent=self)
             return
-        outdir = filedialog.askdirectory(title='選擇 HTML 輸出資料夾', parent=self)
-        if not outdir:
+        parent_dir = filedialog.askdirectory(title='選擇輸出位置（會在底下建新資料夾，不覆蓋原有檔案）', parent=self)
+        if not parent_dir:
+            return
+        try:
+            outdir = hlk_wtl.new_export_dir(parent_dir, os.path.splitext(self.pkg.name)[0])
+        except OSError as e:
+            messagebox.showerror('匯出失敗', '無法建立輸出資料夾：%s' % (e.strerror or e), parent=self)
             return
         self.running = True
         self._result = None
@@ -227,7 +238,8 @@ class ExportDialog(tk.Toplevel):
             try:
                 def prog(i, n, nm):
                     self._msg_val = '%d/%d　%s' % (i, n, nm)
-                n, errs, idx = hlk_wtl.export_logs(self.pkg, items, outdir, progress=prog)
+                n, errs, idx = hlk_wtl.export_logs(self.pkg, items, outdir, progress=prog,
+                                                   mode='te' if self.te_mode else 'all')
                 self._result = (n, errs, idx, outdir)
             except Exception as e:
                 self._result = ('ERR', e, traceback.format_exc(), outdir)
@@ -248,7 +260,7 @@ class ExportDialog(tk.Toplevel):
         res, self._result = self._result, None
         if res[0] == 'ERR':
             self._msg.set('匯出失敗')
-            messagebox.showerror('匯出失敗', str(res[1]), parent=self)
+            messagebox.showerror('匯出失敗', hlk_core.friendly_error(res[1]), parent=self)
             return
         n, errs, idx, outdir = res
         self._msg.set('完成 %d 份 → %s' % (n, outdir))
@@ -264,7 +276,7 @@ class App(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        self.title('HLK 側項檢視 / Log 匯出工具')
+        self.title('HLK 測試項檢視 / Log 匯出工具')
         self.geometry('1220x680')
         self.pkg = None
         self._result = None
@@ -277,12 +289,12 @@ class App(tk.Tk):
         m1.add_command(label='結束', command=self.destroy)
         men.add_cascade(label='檔案', menu=m1)
         m2 = tk.Menu(men, tearoff=0)
-        m2.add_command(label='選擇側項 Te.wtl 轉換成 .htm…', command=lambda: self.export_dialog())
+        m2.add_command(label='選擇測試項 Te.wtl 轉換成 .htm…', command=lambda: self.export_dialog())
         m2.add_command(label='獨立 .wtl 轉單頁 .htm…', command=self.open_wtl_dialog)
         m2.add_command(label='進階：選擇所有類型 Log 匯出…', command=lambda: self.export_dialog(te_mode=False))
         men.add_cascade(label='Log', menu=m2)
         m3 = tk.Menu(men, tearoff=0)
-        m3.add_command(label='匯出側項結果 Excel (.xlsx)…', command=self.export_excel)
+        m3.add_command(label='匯出測試項結果 Excel (.xlsx)…', command=self.export_excel)
         men.add_cascade(label='報表', menu=m3)
         self.config(menu=men)
         self.bind('<Control-o>', lambda e: self.open_dialog())
@@ -291,7 +303,7 @@ class App(tk.Tk):
         bar.pack(fill='x')
         ttk.Button(bar, text='開啟 HLK 檔案…', command=self.open_dialog).pack(side='left')
         ttk.Button(bar, text='Te.wtl → .htm 匯出…', command=lambda: self.export_dialog()).pack(side='left', padx=8)
-        ttk.Button(bar, text='匯出側項結果 Excel…', command=self.export_excel).pack(side='left')
+        ttk.Button(bar, text='匯出測試項結果 Excel…', command=self.export_excel).pack(side='left')
         self.update_button = ttk.Button(bar, text='↓', width=4)
         self.update_results = queue.Queue()
         self.after_idle(self.check_update)
@@ -309,7 +321,7 @@ class App(tk.Tk):
         self.f_search.pack(side='left')
         self.f_search.bind('<KeyRelease>', lambda e: self._populate())
         self.f_only_run = tk.BooleanVar(value=True)
-        ttk.Checkbutton(f2, text='只顯示已執行的側項', variable=self.f_only_run,
+        ttk.Checkbutton(f2, text='只顯示已執行的測試項', variable=self.f_only_run,
                         command=self._populate).pack(side='left', padx=12)
         self.lbl_sum = ttk.Label(f2, text='')
         self.lbl_sum.pack(side='right')
@@ -319,7 +331,7 @@ class App(tk.Tk):
         self.tree = ttk.Treeview(wrap, columns=self.COLS, show='headings', selectmode='browse')
         widths = {'status': 70, 'name': 460, 'features': 240, 'machine': 130,
                   'start': 145, 'end': 145, 'logs': 60}
-        heads = {'status': '結果', 'name': '測試側項', 'features': '所屬功能 (Feature)', 'machine': '測試機器',
+        heads = {'status': '結果', 'name': '測試項', 'features': '所屬功能 (Feature)', 'machine': '測試機器',
                  'start': '開始時間', 'end': '結束時間', 'logs': 'Log 數'}
         for c in self.COLS:
             self.tree.heading(c, text=heads[c], command=lambda c=c: self._sort_by(c))
@@ -336,7 +348,7 @@ class App(tk.Tk):
         self._sort_state = {}
 
         self.lbl_hint = ttk.Label(self, padding=(8, 2, 8, 6), foreground='#555',
-                                  text='提示：按兩下側項（或選取後按 Enter）→ 該側項 Run Test 的 Te.wtl 已勾選，選資料夾後即轉成「側項名稱.htm」；工具列「Te.wtl → .htm 匯出…」可批次多選（全選/只選 FAIL）。')
+                                  text='提示：按兩下測試項（或選取後按 Enter）→ 該測試項 Run Test 的 Te.wtl 已勾選，選資料夾後即轉成「測試項名稱.htm」；工具列「Te.wtl → .htm 匯出…」可批次多選（全選/只選 FAIL）。')
         self.lbl_hint.pack(fill='x')
 
     # --------------------------------------------------------------- 開啟
@@ -389,8 +401,7 @@ class App(tk.Tk):
         try:
             dst = hlk_wtl.convert_wtl_file(fp, outdir)
         except Exception as e:
-            messagebox.showerror('轉換失敗', '%s\n%s' % (e, traceback.format_exc()[:600]),
-                                 parent=self)
+            messagebox.showerror('轉換失敗', hlk_core.friendly_error(e), parent=self)
             return
         self.status.set('已轉換：%s' % dst)
         if messagebox.askyesno('轉換完成',
@@ -406,6 +417,8 @@ class App(tk.Tk):
 
         def worker():
             try:
+                if fp.lower().endswith('.hlkp'):
+                    raise ValueError('視窗版不支援 .hlkp 專案檔，請用網頁版開啟（Run-HLK-Viewer.bat）。')
                 pkg = hlk_core.HlkPackage(fp)
                 self._result = ('ok', pkg)
             except Exception as e:
@@ -420,12 +433,23 @@ class App(tk.Tk):
         res, self._result = self._result, None
         if res[0] == 'err':
             self.status.set('載入失敗')
-            messagebox.showerror('載入失敗', '%s\n\n%s' % (res[1], res[2][:1200]))
+            sys.stderr.write(res[2])
+            messagebox.showerror('載入失敗', hlk_core.friendly_error(res[1]))
             return
+        old = getattr(self, 'pkg', None)
         self.pkg = res[1]
+        if old is not None and old is not self.pkg:
+            try:
+                old.close()
+            except Exception:
+                pass
+        try:
+            hlk_core.prune_cache(protect=[hlk_core.cache_key_dir(self.pkg.path)])
+        except Exception:
+            pass
         s = self.pkg.summary()
-        self.title('HLK 側項檢視 / Log 匯出工具　—　%s (%s)' % (self.pkg.project_name or self.pkg.name, self.pkg.name))
-        self.lbl_sum.config(text='側項總計 %d　已執行 %d（PASS %d / FAIL %d）　未執行 %d　Log %d 個'
+        self.title('HLK 測試項檢視 / Log 匯出工具　—　%s (%s)' % (self.pkg.project_name or self.pkg.name, self.pkg.name))
+        self.lbl_sum.config(text='測試項總計 %d　已執行 %d（PASS %d / FAIL %d）　未執行 %d　Log %d 個'
                             % (s['total'], s['run'], s['pass'], s['fail'], s['notrun'], s['nlogs']))
         self.status.set('已載入：%s' % self.pkg.name)
         self._populate()
@@ -504,19 +528,19 @@ class App(tk.Tk):
         ExportDialog(self, self.pkg, only_test=only_test, te_mode=te_mode)
 
     def export_excel(self):
-        """把「目前篩選條件」下的側項結果清單匯出成 Excel (.xlsx)"""
+        """把「目前篩選條件」下的測試項結果清單匯出成 Excel (.xlsx)"""
         if not self.pkg:
             messagebox.showinfo('尚未載入', '請先開啟 .hlk / .hlkx 檔案')
             return
         rows = self._filtered_sorted_rows()
         if not rows:
-            messagebox.showinfo('匯出 Excel', '目前篩選條件下沒有側項')
+            messagebox.showinfo('匯出 Excel', '目前篩選條件下沒有測試項')
             return
         s = self.pkg.summary()
-        default = '%s_側項結果.xlsx' % re.sub(r'[<>:"/\\|?*]', '_',
+        default = '%s_測試項結果.xlsx' % re.sub(r'[<>:"/\\|?*]', '_',
                                               self.pkg.project_name or 'HLK')
         fp = filedialog.asksaveasfilename(
-            title='匯出側項結果 Excel', parent=self, defaultextension='.xlsx',
+            title='匯出測試項結果 Excel', parent=self, defaultextension='.xlsx',
             initialfile=default, initialdir=os.path.expanduser('~\\Desktop'),
             filetypes=[('Excel 活頁簿', '*.xlsx')])
         if not fp:
@@ -533,12 +557,11 @@ class App(tk.Tk):
                                  parent=self)
             return
         except Exception as e:
-            messagebox.showerror('匯出失敗', '%s\n%s' % (e, traceback.format_exc()[:600]),
-                                 parent=self)
+            messagebox.showerror('匯出失敗', hlk_core.friendly_error(e), parent=self)
             return
         self.status.set('已匯出 Excel：%s（%d 列）' % (os.path.basename(fp), len(data)))
         if messagebox.askyesno('Excel 已產生',
-                               '已依目前篩選條件匯出 %d 列側項結果：\n%s\n\n是否開啟檔案？'
+                               '已依目前篩選條件匯出 %d 列測試項結果：\n%s\n\n是否開啟檔案？'
                                % (len(data), fp), parent=self):
             try:
                 os.startfile(fp)
@@ -548,32 +571,6 @@ class App(tk.Tk):
 
 def main():
     args = sys.argv[1:]
-    if args and args[0] in ('--cli-export-all', '--cli-export-all-logs'):
-        inpath, outdir = args[1], args[2]
-        all_logs = args[0] == '--cli-export-all-logs'
-        pkg = hlk_core.HlkPackage(inpath)
-        items = []
-        for t in pkg.tests:
-            if t['rid'] is None:
-                continue
-            if all_logs:
-                for l in t['logs']:
-                    items.append({'test_name': t['name'], 'test_status': t['rstatus'],
-                                  'log_name': l['name'], 'log_id': l['log_id'], 'task': l['task']})
-            else:
-                l = ExportDialog._pick_te(t)
-                if l:
-                    items.append({'test_name': t['name'], 'test_status': t['rstatus'],
-                                  'log_name': l['name'], 'log_id': l['log_id'], 'task': l['task'],
-                                  'out_name': t['name'], 'out_ext': '.htm'})
-        def prog(i, n, nm):
-            if i % 25 == 0 or i == n:
-                print('%d/%d %s' % (i, n, nm))
-        n, errs, idx = hlk_wtl.export_logs(pkg, items, outdir, progress=prog)
-        print('匯出 %d 份 → %s' % (n, idx))
-        for e in errs[:10]:
-            print('錯誤:', e)
-        return
     app = App()
     if args and os.path.isfile(args[0]):
         if args[0].lower().endswith('.wtl'):

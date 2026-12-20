@@ -3,294 +3,204 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#f3f5f9">
 <link rel="icon" href="data:,">
 <title>HLK Viewer</title>
 <link rel="stylesheet" href="/ui-kit.css">
-<link rel="stylesheet" href="/app.css">
-<!-- 深淺色／強調色：網址 ?theme=&accent=（Hub 嵌入時帶入）> 本機記憶 > 跟隨系統 -->
+<link rel="stylesheet" href="/style.css">
+<!-- 深淺色／風格：網址 ?theme=&style=（Hub 嵌入時帶入）> 本機記憶 > 預設 -->
 <script src="/tb-theme.js" data-tb-tool></script>
-<script src="/tb-icons.js"></script>
-<script src="/tb-dirpicker.js"></script>
 </head>
 <body class="tb-app">
-<header class="tool-topbar tb-hide-embedded">
-  <div class="tool-topbar__brand"><span class="tb-card__icon"><i data-tb-icon="file-text" data-size="17"></i></span>HLK Viewer</div>
-  <div class="tb-row tb-row--end tool-topbar__controls">
-    <span id="server-port" class="tool-topbar__port">本機服務 port —</span>
-    <button id="standalone-update" class="tb-btn tb-btn--icon tb-hidden" type="button" hidden><i data-tb-icon="download" aria-hidden="true"></i></button>
-    <span id="server-state" class="tb-badge" role="status">連線中…</span>
-    <button id="theme-toggle" class="tb-btn tb-btn--icon" type="button" aria-label="切換主題"><i data-tb-icon="sun"></i></button>
-  </div>
-</header>
+<div class="hv-shell">
+  <!-- 頁首：目前檔案＋開啟；.hlkp 才有分頁；嵌在 Hub 時藏服務狀態與深淺色 -->
+  <header class="tb-appbar hv-appbar">
+    <div class="tb-appbar__brand"><span class="hv-logo"><i data-tb-icon="file-text" data-size="16"></i></span><span class="tb-appbar__title">HLK Viewer</span><span class="tb-appbar__ver" id="ver">1.3.0</span></div>
+    <nav class="tb-appbar__tabs" id="prjTabs" aria-label=".hlkp 分頁" hidden>
+      <button type="button" class="tb-tab" data-tab="pv-runs"><i data-tb-icon="list-checks" data-size="15"></i>執行紀錄</button>
+      <button type="button" class="tb-tab" data-tab="pv-errors"><i data-tb-icon="triangle-alert" data-size="15"></i>錯誤<span class="hv-tabn" id="errTabN" hidden>0</span></button>
+      <button type="button" class="tb-tab" data-tab="pv-chunks"><i data-tb-icon="file-code" data-size="15"></i>Log 串流</button>
+    </nav>
+    <div class="tb-appbar__end">
+      <button type="button" class="hv-file" id="fileBtn" hidden><span class="tb-badge tb-badge--accent" id="fileKind"></span><span class="hv-file__name" id="fileName"></span></button>
+      <button type="button" class="tb-btn tb-btn--sm" id="openBtn"><i data-tb-icon="folder-open"></i>開啟…</button>
+      <button type="button" class="tb-btn tb-btn--ghost tb-btn--icon tb-btn--sm" id="fileMenu" title="最近開過、關閉檔案、清除暫存" aria-label="更多"><i data-tb-icon="ellipsis"></i></button>
+      <button id="standalone-update" class="tb-btn tb-btn--ghost tb-btn--icon tb-hidden tb-hide-embedded" type="button" hidden><i data-tb-icon="download" aria-hidden="true"></i></button>
+      <span class="tb-svc tb-hide-embedded" id="svc" role="status"><span class="tb-dot" id="svcDot"></span><span id="svcText">連線中…</span></span>
+      <button type="button" class="tb-btn tb-btn--ghost tb-btn--icon tb-hide-embedded" id="modeBtn" title="切換深淺色" aria-label="切換深淺色"><i data-tb-icon="moon"></i></button>
+    </div>
+  </header>
 
-<!-- ============ 分頁（視圖切換，對齊 Build Runner／Git Ref Manager 的 tb-tab 標準） ============ -->
-<nav class="tb-tabs tool-tabs" aria-label="HLK Viewer 檢視">
-  <button class="tb-tab is-active" id="ptab-runs" type="button"><i data-tb-icon="package"></i>測試項</button>
-  <button class="tb-tab hidden" id="ptab-errors" type="button"><i data-tb-icon="triangle-alert"></i>錯誤</button>
-  <button class="tb-tab hidden" id="ptab-chunks" type="button"><i data-tb-icon="file-code"></i>Log 串流</button>
-</nav>
+  <main class="hv-main">
+    <!-- ================= 還沒開檔 ================= -->
+    <section class="hv-page hv-page--narrow" id="v-empty">
+      <div class="tb-page-head"><div><h1 class="tb-page-head__title">開啟 HLK 結果檔</h1>
+        <div class="tb-page-head__sub">不用開 HLK Studio 也能看 PASS／FAIL、預覽 Log、匯出報表。只讀取檔案，不會修改它。</div></div></div>
+      <div class="tb-drop hv-drop" id="drop" aria-label="選擇或拖放 HLK 檔案">
+        <i data-tb-icon="upload" data-size="30"></i>
+        <div class="tb-drop__title">把檔案拖進來，或點一下選檔</div>
+        <div class="tb-drop__hint">.hlkx／.hlk 結果檔、.hlkp 專案檔、單一 .wtl</div>
+      </div>
+      <div class="tb-card tb-stack">
+        <h2 class="tb-card__title">或輸入路徑</h2>
+        <div class="tb-input-row"><input class="tb-input tb-input--mono" id="pathIn" placeholder="例如 D:\HLKResults\PlatformA-HLK-Run.hlkx" aria-label="檔案路徑" spellcheck="false"><button type="button" class="tb-btn tb-btn--icon" id="pathPick" title="選檔案" aria-label="選檔案"><i data-tb-icon="folder-open"></i></button><button type="button" class="tb-btn tb-btn--primary" id="pathOpen">開啟</button></div>
+        <div class="tb-field__hint">在這台電腦上的檔案建議用路徑開，不用先複製一份；拖進來的檔案會先複製到暫存區。</div>
+      </div>
+      <div class="tb-card tb-stack" id="recentCard" hidden>
+        <div class="hv-head"><h2 class="tb-card__title">最近開過</h2><span class="tb-spacer"></span><button type="button" class="tb-btn tb-btn--ghost tb-btn--sm" id="recentClear">清除清單</button></div>
+        <div class="tb-list" id="recentList"></div>
+      </div>
+    </section>
 
-<main class="hlk-main">
-  <!-- ============ 開檔 ============ -->
-  <section class="tb-card">
-    <div class="tb-card__head hlk-file-head">
-      <h2 class="tb-card__title">HLK 結果檔</h2>
-      <span class="tb-card__label" id="file-label">開啟 .hlk/.hlkx/.hlkp 以檢視側項與 Log（單一 .wtl 可直開預覽）</span>
-      <span class="tb-badge" id="state-badge">尚未載入</span>
-    </div>
-    <div class="tb-input-row">
-      <input class="tb-input tb-input--mono" id="path-input" type="text"
-             placeholder="例：D:\HLKResults\Project-2026-11-10.hlkx（或拖曳檔案到此視窗）" spellcheck="false">
-      <button class="tb-btn" id="btn-browse" type="button" title="瀏覽本機檔案"><i data-tb-icon="folder-open"></i>瀏覽</button>
-      <button class="tb-btn tb-btn--primary" id="btn-open" type="button">開啟</button>
-      <button class="tb-btn tb-btn--danger hidden" id="btn-close" type="button">關閉</button>
-    </div>
-    <div class="tb-row hlk-chips hidden" id="chips"></div>
-  </section>
-
-  <!-- ============ 獨立 .wtl 單檔模式 ============ -->
-  <section class="tb-card hidden" id="wtl-card">
-    <div class="tb-card__head hlk-file-head">
-      <h2 class="tb-card__title">獨立 .wtl 檔案</h2>
-      <span class="tb-card__label" id="wtl-label"></span>
-    </div>
-    <p class="tb-field__hint">獨立 .wtl 沒有 test config 脈絡，報表為 Complete Test Log 單頁（RTI 時間戳完整）。按「關閉」可改開 .hlk/.hlkx/.hlkp。</p>
-    <div class="tb-row">
-      <button class="tb-btn tb-btn--primary tb-btn--sm" id="wtl-preview" type="button">線上預覽</button>
-      <a class="tb-btn tb-btn--sm" id="wtl-dl" href="#" target="_blank" rel="noopener">下載 .htm</a>
-    </div>
-  </section>
-
-  <!-- ============ 測試項清單 ============ -->
-  <section class="tb-card hidden" id="list-card">
-    <div class="tb-toolbar hlk-toolbar">
-      <select class="tb-select" id="f-status" style="width:120px">
-        <option value="">全部狀態</option>
-        <option value="1">PASS</option>
-        <option value="2">FAIL</option>
-        <option value="0">未執行</option>
-      </select>
-      <input class="tb-input hlk-search" id="f-search" type="search" placeholder="搜尋側項名稱／機器／功能…">
-      <label class="tb-check" id="f-run-label"><input type="checkbox" id="f-run"> 只顯示已執行</label>
-      <span class="tb-spacer"></span>
-      <span class="tb-muted tb-small" id="row-count"></span>
-    </div>
-    <div class="tb-toolbar hlk-toolbar" id="tb-export-row">
-      <button class="tb-btn tb-btn--sm" id="sel-all" type="button">全選</button>
-      <button class="tb-btn tb-btn--sm" id="sel-fail" type="button">只選 FAIL</button>
-      <button class="tb-btn tb-btn--sm" id="sel-pass" type="button">只選 PASS</button>
-      <button class="tb-btn tb-btn--sm tb-btn--ghost" id="sel-none" type="button">清空</button>
-      <button class="tb-btn tb-btn--sm" id="btn-adv" type="button" title="跨側項勾選所有類型 Log（含非 Te.wtl）">所有類型 Log 匯出…</button>
-      <span class="tb-muted tb-small">已選 <b id="sel-count">0</b> 項（Te.wtl）</span>
-      <span class="tb-spacer"></span>
-      <input class="tb-input tb-input--mono hlk-outdir" id="outdir-input" type="text" title="匯出資料夾（留空＝伺服器預設 exports\日期）" placeholder="輸出資料夾">
-      <button class="tb-btn tb-btn--sm" id="btn-xlsx" type="button" title="依目前篩選/排序把側項結果清單匯成 Excel（.xlsx）">匯出 Excel 報表</button>
-      <button class="tb-btn tb-btn--primary tb-btn--sm" id="btn-export" type="button" disabled>
-        <svg class="tb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></svg>
-        匯出選取 Log
-      </button>
-    </div>
-    <div class="tb-table-wrap hlk-table-wrap">
-      <table class="tb-table" id="tbl">
-        <thead id="thead-res"><tr>
-          <th class="hck"><input type="checkbox" id="ck-head" title="選取本页可见列"></th>
-          <th data-sort="status" class="hnum sortable">狀態</th>
-          <th data-sort="name" class="sortable">測試項</th>
-          <th data-sort="feature" class="sortable">功能</th>
-          <th data-sort="machine" class="sortable">機器</th>
-          <th data-sort="start" class="sortable">開始時間</th>
-          <th data-sort="end" class="sortable">結束時間</th>
-          <th data-sort="logs" class="hnum sortable">Log</th>
-          <th>Te.wtl</th>
-        </tr></thead>
-        <thead id="thead-prj" class="hidden"><tr>
-          <th data-sort="time" class="sortable">時間</th>
-          <th data-sort="status" class="sortable">狀態</th>
-          <th data-sort="job" class="sortable">測試項</th>
-          <th data-sort="target" class="sortable">機器</th>
-          <th data-sort="duration" class="hnum sortable">耗時</th>
-          <th>Bugcheck</th>
-        </tr></thead>
-        <thead id="thead-err" class="hidden"><tr>
-          <th data-sort="time" class="sortable">時間</th>
-          <th data-sort="type" style="width:90px">類型</th>
-          <th data-sort="machine" class="sortable" style="width:200px">來源／機器</th>
-          <th>訊息</th>
-        </tr></thead>
-        <thead id="thead-chunk" class="hidden"><tr>
-          <th class="hnum sortable" data-sort="id" style="width:60px">#</th>
-          <th data-sort="kind" class="sortable" style="width:90px">類型</th>
-          <th data-sort="exe" class="sortable">來源／機器</th>
-          <th data-sort="time" class="sortable" style="width:170px">時間</th>
-          <th class="hnum sortable" data-sort="size" style="width:90px">大小</th>
-          <th style="width:130px">動作</th>
-        </tr></thead>
-        <tbody id="tbody"></tbody>
-      </table>
-    </div>
-  </section>
-
-  <div class="tb-empty" id="empty">尚無資料：請輸入 .hlk/.hlkx/.hlkp/.wtl 路徑、按「瀏覽」或直接拖曳檔案到此視窗。</div>
-</main>
-
-<!-- ============ 單項 Log 彈窗 ============ -->
-<div class="hlk-mask tb-theme-backdrop hidden" id="row-mask">
-  <div class="hlk-modal tb-theme-dialog" role="dialog" aria-label="測試項 Log">
-    <div class="hlk-modal__head">
-      <span class="hlk-modal__title" id="rm-title">Log</span>
-      <span class="tb-spacer"></span>
-      <button class="tb-btn tb-btn--sm tb-btn--ghost hlk-modal__x" id="rm-close" type="button" title="關閉（Esc）">✕</button>
-    </div>
-    <div class="hlk-modal__body">
-      <div id="rm-list">
-        <div class="tb-table-wrap">
-          <table class="tb-table">
-            <thead><tr><th>Log</th><th>Task</th><th class="hnum">大小</th><th></th></tr></thead>
-            <tbody id="rm-tbody"></tbody>
-          </table>
+    <!-- ================= .hlkx 結果檔 ================= -->
+    <section class="hv-page" id="v-results" hidden>
+      <div class="hv-title">
+        <div class="hv-title__main"><h1 class="tb-page-head__title" id="rTitle"></h1>
+          <div class="tb-page-head__sub tb-mono" id="rSub"></div></div>
+        <div class="hv-title__acts">
+          <button type="button" class="tb-btn" id="xlsxBtn"><i data-tb-icon="download"></i>匯出 Excel</button>
+          <button type="button" class="tb-btn tb-btn--primary" id="exportBtn"><i data-tb-icon="download"></i>匯出 Log…</button>
         </div>
       </div>
-      <div id="rm-preview" class="hidden">
-        <iframe id="rm-frame" title="Log 預覽" src="about:blank"></iframe>
+
+      <div class="tb-metrics hv-metrics" id="metrics"></div>
+
+      <div class="tb-split hv-split" id="resSplit">
+        <div class="tb-split__main">
+          <div class="tb-card hv-listcard">
+            <div class="tb-filterbar hv-filter">
+              <div id="stChips"></div>
+              <div class="tb-filterbar__search"><i data-tb-icon="search" data-size="15"></i><input class="tb-input" id="q" placeholder="搜尋測試項、功能、機器" aria-label="搜尋"></div>
+              <select class="tb-select hv-sm" id="machSel" aria-label="機器"><option value="">所有機器</option></select>
+              <span class="tb-filterbar__count" id="cnt"></span>
+            </div>
+            <div class="tb-table-wrap hv-tablewrap">
+              <table class="tb-table hv-table" id="resTable">
+                <thead><tr><th class="hv-ck"><input type="checkbox" id="ckAll" aria-label="全選目前清單"></th><th data-sort="st">狀態</th><th data-sort="name">測試項</th><th class="hv-feat">功能</th><th data-sort="m">機器</th><th data-sort="d" class="hv-num">耗時</th><th class="hv-num">Log</th></tr></thead>
+                <tbody id="resBody"></tbody>
+              </table>
+            </div>
+            <div class="hv-selbar" id="selBar" hidden>
+              <span><b id="selN">0</b> 項已選</span>
+              <button type="button" class="tb-btn tb-btn--ghost tb-btn--sm" id="selFail">只選 FAIL</button>
+              <button type="button" class="tb-btn tb-btn--ghost tb-btn--sm" id="selNone">清空</button>
+              <span class="tb-spacer"></span>
+              <button type="button" class="tb-btn tb-btn--primary tb-btn--sm" id="selExport"><i data-tb-icon="download"></i>匯出所選…</button>
+            </div>
+          </div>
+        </div>
+        <div class="tb-resizer tb-resizer--x" aria-hidden="true"></div>
+        <aside class="tb-split__aside" id="detail">
+          <div class="tb-card tb-stack hv-detail">
+            <div class="hv-head"><span class="tb-badge" id="dSt"></span><span class="tb-spacer"></span><button type="button" class="tb-btn tb-btn--ghost tb-btn--icon tb-btn--sm" data-tb-split-toggle="resSplit" title="收起細節"><i data-tb-icon="panel-right"></i></button></div>
+            <h2 class="hv-dtitle" id="dName"></h2>
+            <dl class="tb-kv" id="dKv"></dl>
+            <div class="tb-callout tb-callout--danger" id="dFail" hidden><i data-tb-icon="circle-x" data-size="16"></i><div><b>這個測試項 FAIL</b><div class="tb-small">打開 Te.wtl 看是哪一步失敗、錯誤訊息是什麼。</div></div></div>
+            <div class="tb-callout" id="dNotRun" hidden><i data-tb-icon="info" data-size="16"></i><div class="tb-small">這個測試項沒有執行，所以沒有 Log。</div></div>
+            <button type="button" class="tb-btn tb-btn--primary" id="dPreview"><i data-tb-icon="eye"></i>預覽 Te.wtl</button>
+            <div class="hv-head"><h3 class="tb-section-title">Log</h3><span class="tb-badge" id="dLogN">0</span></div>
+            <ul class="tb-filelist hv-logs" id="dLogs"></ul>
+          </div>
+        </aside>
       </div>
-    </div>
-    <div class="hlk-modal__foot">
-      <button class="tb-btn tb-btn--sm hidden" id="rm-back" type="button">← 回 Log 清單</button>
-      <span class="tb-muted tb-small" id="rm-note"></span>
-      <span class="tb-spacer"></span>
-      <a class="tb-btn tb-btn--sm hidden" id="rm-dl" href="#" target="_blank" rel="noopener" title="下載目前預覽的 Log（Te.wtl 轉成 .htm）">下載此檔（.htm）</a>
-      <button class="tb-btn tb-btn--primary tb-btn--sm" id="rm-export" type="button">匯出此側項全部 Log</button>
-    </div>
-  </div>
-</div>
+    </section>
 
-<!-- ============ Log 串流 chunk 預覽彈窗 ============ -->
-<div class="hlk-mask tb-theme-backdrop hidden" id="pc-mask">
-  <div class="hlk-modal tb-theme-dialog" role="dialog" aria-label="Log chunk 預覽">
-    <div class="hlk-modal__head">
-      <span class="hlk-modal__title" id="pc-title">Log chunk</span>
-      <span class="tb-spacer"></span>
-      <button class="tb-btn tb-btn--sm tb-btn--ghost hlk-modal__x" id="pc-close" type="button" title="關閉（Esc）">✕</button>
-    </div>
-    <div class="hlk-modal__body">
-      <iframe id="pc-frame" title="chunk 預覽" src="about:blank"></iframe>
-    </div>
-    <div class="hlk-modal__foot">
-      <span class="tb-muted tb-small" id="pc-note"></span>
-      <span class="tb-spacer"></span>
-      <a class="tb-btn tb-btn--sm" id="pc-dl" href="#" target="_blank" rel="noopener">下載原始檔</a>
-      <a class="tb-btn tb-btn--primary tb-btn--sm" id="pc-dl-htm" href="#" target="_blank" rel="noopener" title="下載轉換後的 HTML（WTL→Complete Report；其他類型含文字內容）">下載 .htm</a>
-    </div>
-  </div>
-</div>
+    <!-- ================= .hlkp 專案檔 ================= -->
+    <section class="hv-page" id="v-project" hidden>
+      <div class="hv-title">
+        <div class="hv-title__main"><h1 class="tb-page-head__title" id="pTitle"></h1>
+          <div class="tb-page-head__sub tb-mono" id="pSub"></div></div>
+      </div>
+      <div class="tb-callout tb-callout--warn" id="pTrunc" hidden><i data-tb-icon="triangle-alert" data-size="16"></i><div class="tb-small" id="pTruncText"></div></div>
+      <div class="tb-callout"><i data-tb-icon="info" data-size="16"></i><div class="tb-small">專案檔只帶執行紀錄和錯誤，逐項 Log 存在 HLK Controller 上。要看 Log，請從 HLK Studio 匯出 .hlkx。</div></div>
+      <div class="tb-metrics hv-metrics" id="pMetrics"></div>
 
-<!-- ============ 匯出進度彈窗 ============ -->
-<div class="hlk-mask tb-theme-backdrop hidden" id="ex-mask">
-  <div class="hlk-modal tb-theme-dialog hlk-modal--sm" role="dialog" aria-label="匯出進度">
-    <div class="hlk-modal__head">
-      <span class="hlk-modal__title">匯出 Log</span>
-    </div>
-    <div class="hlk-modal__body">
-      <div id="ex-running">
-        <div class="tb-progress"><div class="tb-progress__bar" id="ex-bar" style="width:0%"></div></div>
-        <div class="tb-row" style="margin-top:8px">
-          <span class="tb-small" id="ex-count">0 / 0</span>
-          <span class="tb-spacer"></span>
-          <span class="tb-muted tb-small hlk-ellipsis" id="ex-current"></span>
+      <div class="hv-ppage" id="pv-runs">
+        <div class="tb-card hv-listcard">
+          <div class="tb-filterbar hv-filter">
+            <div id="runChips"><button type="button" class="tb-chip" data-value="*" aria-pressed="true">全部<span class="tb-chip__n" id="rcAll">0</span></button><button type="button" class="tb-chip" data-value="f">Failed<span class="tb-chip__n" id="rcF">0</span></button><button type="button" class="tb-chip" data-value="p">Passed<span class="tb-chip__n" id="rcP">0</span></button></div>
+            <div class="tb-filterbar__search"><i data-tb-icon="search" data-size="15"></i><input class="tb-input" id="runQ" placeholder="搜尋工作、機器、藍屏代碼" aria-label="搜尋"></div>
+            <span class="tb-filterbar__count" id="runCnt"></span>
+          </div>
+          <div class="tb-table-wrap hv-tablewrap"><table class="tb-table hv-table"><thead><tr><th data-sort="time">時間</th><th data-sort="status">結果</th><th data-sort="job">工作</th><th data-sort="target">機器</th><th data-sort="duration" class="hv-num">耗時</th><th data-sort="bugcheck">藍屏代碼</th></tr></thead><tbody id="runBody"></tbody></table></div>
         </div>
       </div>
-      <div id="ex-done" class="hidden tb-stack">
-        <div class="tb-row"><span class="tb-badge tb-badge--ok" id="ex-result">完成</span>
-          <span class="tb-small" id="ex-summary"></span></div>
-        <div class="tb-muted tb-small tb-mono hlk-ellipsis" id="ex-dir"></div>
-        <ul class="hlk-errs hidden" id="ex-errors"></ul>
+
+      <div class="hv-ppage" id="pv-errors" hidden>
+        <div class="tb-split hv-split" id="errSplit">
+          <div class="tb-split__main"><div class="tb-card hv-listcard">
+            <div class="tb-filterbar hv-filter"><div class="tb-filterbar__search"><i data-tb-icon="search" data-size="15"></i><input class="tb-input" id="errQ" placeholder="搜尋訊息、機器、工作" aria-label="搜尋"></div><span class="tb-filterbar__count" id="errCnt"></span></div>
+            <div class="tb-list" id="errList"></div>
+          </div></div>
+          <div class="tb-resizer tb-resizer--x" aria-hidden="true"></div>
+          <aside class="tb-split__aside"><div class="tb-card tb-stack hv-detail" id="errDetail">
+            <div class="hv-head"><span class="tb-badge" id="errType"></span><span class="tb-small tb-muted tb-mono" id="errTime"></span><span class="tb-spacer"></span><button type="button" class="tb-btn tb-btn--ghost tb-btn--sm" id="errCopy"><i data-tb-icon="copy"></i>複製訊息</button></div>
+            <dl class="tb-kv" id="errKv"></dl>
+            <pre class="tb-log hv-errmsg" id="errMsg"></pre>
+          </div></aside>
+        </div>
       </div>
-    </div>
-    <div class="hlk-modal__foot">
-      <span class="tb-spacer"></span>
-      <button class="tb-btn tb-btn--sm" id="ex-close" type="button">關閉</button>
-      <a class="tb-btn tb-btn--primary tb-btn--sm hidden" id="ex-index" href="#" target="_blank" rel="noopener">開啟索引頁</a>
-    </div>
-  </div>
+
+      <div class="hv-ppage" id="pv-chunks" hidden>
+        <div class="tb-card hv-listcard">
+          <div class="tb-filterbar hv-filter">
+            <div id="chChips"></div>
+            <span class="tb-spacer"></span><span class="tb-filterbar__count" id="chCnt"></span>
+          </div>
+          <div class="tb-table-wrap hv-tablewrap"><table class="tb-table hv-table"><thead><tr><th class="hv-num">#</th><th>類型</th><th>來源</th><th>時間</th><th class="hv-num">大小</th><th class="hv-acts"></th></tr></thead><tbody id="chBody"></tbody></table></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= 單一 .wtl ================= -->
+    <section class="hv-page" id="v-wtl" hidden>
+      <div class="hv-title">
+        <div class="hv-title__main"><h1 class="tb-page-head__title" id="wTitle"></h1>
+          <div class="tb-page-head__sub tb-mono" id="wSub"></div></div>
+        <div class="hv-title__acts"><button type="button" class="tb-btn" id="wTab"><i data-tb-icon="external-link"></i>新分頁開啟</button><button type="button" class="tb-btn tb-btn--primary" id="wDl"><i data-tb-icon="download"></i>下載 .htm</button></div>
+      </div>
+      <div class="tb-card hv-wtlcard"><iframe class="hv-frame" id="wtlFrame" title="Te.wtl 報表"></iframe></div>
+    </section>
+  </main>
 </div>
 
-<!-- 檔案瀏覽改用 ui-kit tb-dirpicker.js 共用元件（DOM 由元件動態產生） -->
-
-<!-- ============ 錯誤訊息彈窗 ============ -->
-<div class="hlk-mask tb-theme-backdrop hidden" id="ms-mask">
-  <div class="hlk-modal tb-theme-dialog" role="dialog" aria-label="錯誤訊息">
-    <div class="hlk-modal__head">
-      <span class="hlk-modal__title" id="ms-title">錯誤</span>
+<!-- 預覽 Log -->
+<dialog class="tb-dialog tb-dialog--xl hv-pvdlg" id="pvDlg">
+  <div class="tb-dialog__head"><div class="hv-pvhead"><span class="tb-badge" id="pvBadge"></span><span class="tb-dialog__title" id="pvTitle"></span><span class="tb-muted tb-small" id="pvSub"></span></div><button type="button" class="tb-dialog__close" data-tb-close aria-label="關閉"><i data-tb-icon="x"></i></button></div>
+    <div class="tb-dialog__content hv-pvbody"><iframe class="hv-frame" id="pvFrame" title="Log 預覽"></iframe></div>
+    <div class="tb-dialog__foot">
+      <button type="button" class="tb-btn tb-btn--ghost tb-btn--sm" id="pvPrev" title="同一個測試項的上一份 Log（←）"><i data-tb-icon="chevron-left"></i>上一份</button>
+      <span class="tb-small tb-muted" id="pvPos"></span>
+      <button type="button" class="tb-btn tb-btn--ghost tb-btn--sm" id="pvNext" title="下一份 Log（→）">下一份<i data-tb-icon="chevron-right"></i></button>
       <span class="tb-spacer"></span>
-      <button class="tb-btn tb-btn--sm tb-btn--ghost hlk-modal__x" id="ms-close" type="button" title="關閉（Esc）">✕</button>
+      <button type="button" class="tb-btn tb-btn--sm" id="pvRaw" hidden><i data-tb-icon="download"></i>原始檔</button>
+      <button type="button" class="tb-btn tb-btn--sm" id="pvTab"><i data-tb-icon="external-link"></i>新分頁開啟</button>
+      <button type="button" class="tb-btn tb-btn--sm tb-btn--primary" id="pvDl"><i data-tb-icon="download"></i>下載 .htm</button>
     </div>
-    <div class="hlk-modal__body">
-      <div class="tb-small tb-muted hidden" id="ms-meta" style="margin-bottom:6px"></div>
-      <pre class="hlk-msg" id="ms-body"></pre>
-    </div>
-    <div class="hlk-modal__foot">
-      <span class="tb-muted tb-small" id="ms-note"></span>
-      <span class="tb-spacer"></span>
-      <button class="tb-btn tb-btn--sm" id="ms-ok" type="button">關閉</button>
-    </div>
-  </div>
-</div>
+</dialog>
 
-<!-- ============ 所有類型 Log 匯出彈窗（跨側項, 對照 GUI「Log→進階」） ============ -->
-<div class="hlk-mask tb-theme-backdrop hidden" id="ad-mask">
-  <div class="hlk-modal tb-theme-dialog" role="dialog" aria-label="所有類型 Log 匯出">
-    <div class="hlk-modal__head">
-      <span class="hlk-modal__title">所有類型 Log 匯出（跨側項）</span>
-      <span class="tb-spacer"></span>
-      <button class="tb-btn tb-btn--sm tb-btn--ghost hlk-modal__x" id="ad-close" type="button" title="關閉（Esc）">✕</button>
+<!-- 匯出 Log -->
+<dialog class="tb-dialog tb-dialog--md" id="exDlg">
+  <div class="tb-dialog__head"><span class="tb-dialog__title">匯出 Log</span><button type="button" class="tb-dialog__close" data-tb-close aria-label="關閉"><i data-tb-icon="x"></i></button></div>
+    <div class="tb-dialog__content tb-stack">
+      <div class="tb-field"><span class="tb-field__label">範圍</span>
+        <div class="tb-seg" role="group" id="exScope"><button type="button" class="tb-seg__btn" data-v="sel">已選 <span id="exNSel">0</span> 項</button><button type="button" class="tb-seg__btn" data-v="list">目前清單 <span id="exNList">0</span> 項</button><button type="button" class="tb-seg__btn" data-v="fail">只有 FAIL <span id="exNFail">0</span> 項</button></div></div>
+      <div class="tb-field"><span class="tb-field__label">內容</span>
+        <label class="tb-choice"><input type="radio" name="exWhat" value="te" checked><span><span class="tb-choice__title">每個測試項的 Te.wtl</span><span class="tb-choice__desc">轉成 HLK Manager 樣式的 .htm，檔名用測試項名稱，附索引頁。</span></span></label>
+        <label class="tb-choice"><input type="radio" name="exWhat" value="all"><span><span class="tb-choice__title">所有 Log</span><span class="tb-choice__desc">文字檔和 .wtl 轉 .htm，其他檔案原樣複製。</span></span></label>
+        <div id="exTypes" class="hv-types" hidden></div>
+      </div>
+      <div class="tb-field"><span class="tb-field__label">輸出到</span>
+        <div class="tb-input-row"><input class="tb-input tb-input--mono" id="exDir" aria-label="輸出資料夾" spellcheck="false"><button type="button" class="tb-btn tb-btn--icon" id="exPick" title="選資料夾" aria-label="選資料夾"><i data-tb-icon="folder-open"></i></button></div>
+        <div class="tb-field__hint">會在這裡建立新資料夾 <span class="tb-mono" id="exFolder"></span>，不會覆蓋原有檔案。</div></div>
+      <div class="hv-exsum" id="exSum"></div>
     </div>
-    <div class="tb-toolbar hlk-toolbar" style="padding-inline:4px">
-      <input class="tb-input hlk-search" id="ad-search" type="search" placeholder="過濾側項／Log 名稱／工作…">
-      <button class="tb-btn tb-btn--sm" id="ad-all" type="button">全選</button>
-      <button class="tb-btn tb-btn--sm" id="ad-wtl" type="button">只選 .wtl / .html</button>
-      <button class="tb-btn tb-btn--sm tb-btn--ghost" id="ad-none" type="button">清空</button>
-      <span class="tb-spacer"></span>
-      <span class="tb-muted tb-small">已選 <b id="ad-count">0</b> 筆（上限 2000）</span>
-    </div>
-    <div class="hlk-modal__body">
-      <div id="ad-list" class="hlk-ad-list"></div>
-      <p id="ad-trunc" class="tb-field__hint hidden"></p>
-    </div>
-    <div class="hlk-modal__foot">
-      <span class="tb-muted tb-small">非文字 Log 原樣複製；文字／.wtl 轉 HTML。輸出資料夾同「匯出選取 Log」。</span>
-      <span class="tb-spacer"></span>
-      <button class="tb-btn tb-btn--sm" id="ad-cancel" type="button">取消</button>
-      <button class="tb-btn tb-btn--primary tb-btn--sm" id="ad-export" type="button" disabled>匯出選取</button>
-    </div>
-  </div>
-</div>
+    <div class="tb-dialog__foot"><span class="tb-spacer"></span><button type="button" class="tb-btn" data-tb-close>取消</button><button type="button" class="tb-btn tb-btn--primary" id="exGo"><i data-tb-icon="download"></i>開始匯出</button></div>
+</dialog>
 
-<!-- ============ 拖曳上傳覆蓋層 ============ -->
-<div class="hlk-drop hidden" id="drop-mask">
-  <div class="hlk-drop__box">
-    <svg class="tb-icon hlk-drop__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></svg>
-    <div class="hlk-drop__text" id="drop-text">放開以上傳並分析 .hlk／.hlkx／.hlkp／.wtl</div>
-    <div class="tb-progress hidden" id="drop-prog-wrap"><div class="tb-progress__bar" id="drop-bar" style="width:0%"></div></div>
-    <div class="tb-muted tb-small" id="drop-note"></div>
-  </div>
-</div>
-
-<div class="tb-toast-area"><div class="tb-toast hidden" id="toast" role="status"></div></div>
-
-<!-- ============ 右下角通知卡 ============ -->
-<div class="hlk-notice hidden" id="nt-card" role="status">
-  <span class="hlk-notice__icon" id="nt-icon">
-    <svg class="hlk-spin" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M21 12a9 9 0 1 1-8.5-9" stroke-linecap="round"/></svg>
-  </span>
-  <span class="hlk-notice__text">
-    <b class="hlk-notice__title" id="nt-title">處理中…</b>
-    <span class="hlk-notice__sub" id="nt-sub"></span>
-  </span>
-  <button class="hlk-notice__x" id="nt-x" type="button" title="關閉">✕</button>
-</div>
-
+<script src="/tb-icons.js"></script>
+<script src="/tb-kit.js"></script>
+<script src="/tb-dirpicker.js"></script>
 <script src="/app.js"></script>
-<script src="tb-standalone-update.js" defer></script>
+<script src="/tb-standalone-update.js" defer></script>
 </body>
 </html>

@@ -1,1058 +1,788 @@
-/* HLK Viewer web UI — 對接 hlk_web.py（/api/pkg, /api/log, /api/export）。 */
-'use strict';
+/* HLK Viewer 1.3.0 web UI（ui-kit 4.0）— 對接 hlk_web.py。
+ * 畫面：還沒開檔（拖放／路徑／最近開過）、.hlkx 結果檔（指標＋清單＋細節）、.hlkp 專案檔（執行紀錄／錯誤／Log 串流）、單一 .wtl。 */
 (function () {
-  var $ = function (id) { return document.getElementById(id); };
-  var state = {
-    pkg: null,           // /api/pkg result（results: tests／project: runs+errors）
-    sel: {},             // i -> true（選取要匯出 Te.wtl 的側項）
-    sort: { key: 'name', dir: 1 },
-    exporting: false,
-    exTimer: null,
-    loadTimer: null,
-    rowTest: null,       // 彈窗目前測試項列
-    ptab: 'runs',        // project 模式分頁: runs | errors | chunks
-    projRows: null,      // project 模式目前顯示列（供 data-k 索引）
-    chunkData: null,     // .hlkp Log 串流清單（lazy: 首次切分頁才 fetch /api/chunks）
-    chunkLoading: false, // /api/chunks 進行中
-    chunkErr: '',        // /api/chunks 失敗訊息（列表顯示重試按鈕）
-    pkgSeq: 0,           // 封裝世代號: 異步回調比對, 丟棄換檔後的舊回應
-    uploading: false,    // 拖曳上傳進行中
-    rmScroll: 0,         // 單項 Log 清單捲動位置（進預覽再返回時還原）
-    adSel: {},           // 所有類型 Log 匯出彈窗: 'i:l' -> true
-    noticeTimer: null    // 通知卡自動關閉計時器
+  'use strict';
+  var $ = function (s) { return document.querySelector(s); };
+  var $$ = function (s) { return Array.prototype.slice.call(document.querySelectorAll(s)); };
+  var ic = function (n, s) { return window.TbIcons ? TbIcons.svg(n, { size: s || 16 }) : ''; };
+  var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); };
+  var OPEN_EXTS = ['.hlkx', '.hlk', '.hlkp', '.wtl'];
+  var UPLOAD_MAX = 4 * 1024 * 1024 * 1024;
+
+  var S = {
+    pkg: null,          // /api/pkg result（state=ready）
+    seq: 0,             // 換檔世代：丟掉舊檔的慢回應
+    failSeq: 0,         // 已提示過的開檔失敗序號
+    loading: false, loadToast: null, uploading: false,
+    f: '*', q: '', mach: '', sort: { key: 'name', dir: 1 },
+    sel: {}, cur: null,
+    run: { f: '*', q: '', sort: { key: 'time', dir: -1 } },
+    err: { q: '', cur: 0 },
+    ch: { f: '*', data: null, loading: false, error: '' },
+    exporting: false
   };
 
-  // ---------------------------------------------------------------- 通訊
+  /* ---------------------------------------------------------------- 通訊 */
   function getJson(url) {
-    return fetch(url).then(function (r) { return r.json(); });
+    return fetch(url, { cache: 'no-store' }).then(function (r) { return r.json(); });
   }
-  function postJson(url, body) {
+  function post(url, body) {
     return fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Toolbox-Request': '1' },
       body: JSON.stringify(body || {})
     }).then(function (r) { return r.json(); });
   }
-  function fail(res) {
-    var msg = res && res.error ? (res.error.message || res.error.code) : '不明錯誤';
-    toast(msg);
-    return Promise.reject(msg);
+  function errMsg(res, fallback) {
+    return (res && res.error && (res.error.message || res.error.code)) || fallback || '發生錯誤';
   }
-  var toastTimer = null;
-  function toast(msg, ok) {
-    var el = $('toast');
-    el.textContent = msg;
-    el.classList.toggle('tb-toast--ok', !!ok);
-    el.classList.toggle('tb-toast--danger', !ok);
-    el.classList.remove('hidden');
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { el.classList.add('hidden'); }, ok ? 2500 : 6000);
+  function download(url) {
+    var a = document.createElement('a');
+    a.href = url; a.download = ''; a.rel = 'noopener';
+    document.body.appendChild(a); a.click(); a.remove();
+  }
+  function openTab(url) { window.open(url, '_blank', 'noopener'); }
+
+  /* ---------------------------------------------------------------- 格式 */
+  function size(n) {
+    n = +n || 0;
+    if (n < 1024) return n + ' B';
+    if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
+    return (n / 1073741824).toFixed(2) + ' GB';
+  }
+  function parseT(s) {
+    var m = /^(\d{4})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)/.exec(s || '');
+    return m ? new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]).getTime() : NaN;
+  }
+  function durSec(sec) {
+    if (!(sec >= 0) || isNaN(sec)) return '—';
+    if (sec < 60) return Math.round(sec) + ' 秒';
+    var m = Math.round(sec / 60);
+    return m >= 60 ? Math.floor(m / 60) + ' 小時 ' + (m % 60) + ' 分' : m + ' 分';
+  }
+  function testDur(t) { var a = parseT(t.start), b = parseT(t.end); return (isNaN(a) || isNaN(b) || b < a) ? NaN : (b - a) / 1000; }
+  function dateOf(ms) {
+    if (!ms) return '';
+    var d = new Date(ms * 1000), now = new Date();
+    var p = function (x) { return (x < 10 ? '0' : '') + x; };
+    var hm = p(d.getHours()) + ':' + p(d.getMinutes());
+    if (d.toDateString() === now.toDateString()) return '今天 ' + hm;
+    var y = new Date(now); y.setDate(now.getDate() - 1);
+    if (d.toDateString() === y.toDateString()) return '昨天 ' + hm;
+    return d.getFullYear() === now.getFullYear() ? (d.getMonth() + 1) + '/' + d.getDate() : d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate();
+  }
+  function baseName(p) { return String(p || '').replace(/.*[\\/]/, ''); }
+  function extOf(n) { var m = /\.[^.\\/]+$/.exec(n || ''); return m ? m[0].toLowerCase() : ''; }
+  var LBL = { 1: ['PASS', 'ok'], 2: ['FAIL', 'danger'], 0: ['未執行', ''] };
+  function stOf(t) { return t.run ? (t.status === 1 ? 1 : (t.status === 2 ? 2 : 0)) : 0; }
+  function badge(st) { var l = LBL[st] || ['—', '']; return '<span class="tb-badge' + (l[1] ? ' tb-badge--' + l[1] : '') + '">' + l[0] + '</span>'; }
+
+  /* ---------------------------------------------------------------- 畫面切換 */
+  var VIEWS = ['v-empty', 'v-results', 'v-project', 'v-wtl'];
+  var KIND_LABEL = { results: null, project: '.hlkp', wtl: '.wtl' };
+  function show(v) {
+    VIEWS.forEach(function (id) { $('#' + id).hidden = id !== v; });
+    $('#prjTabs').hidden = v !== 'v-project';
+    var p = S.pkg;
+    $('#fileBtn').hidden = v === 'v-empty' || !p;
+    if (p) {
+      $('#fileKind').textContent = KIND_LABEL[p.kind] || (extOf(p.name) || '.hlkx');
+      $('#fileName').textContent = p.name;
+      $('#fileBtn').title = (p.upload ? '拖進來的檔案（暫存副本）' : p.path) + '\n點一下換檔';
+    }
+    document.title = p ? p.name + ' — HLK Viewer' : 'HLK Viewer';
   }
 
-  // 右下角通知卡: kind='load'|'ok'|'err'; ttl>0 自動消失, ttl=0 留到 hideNotice（載入中用）
-  var NT_ICON = {
-    load: '<svg class="hlk-spin" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M21 12a9 9 0 1 1-8.5-9" stroke-linecap="round"/></svg>',
-    ok: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="9"/><path d="m8.5 12.2 2.4 2.4 4.6-5"/></svg>',
-    err: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5"/><circle cx="12" cy="16.4" r="0.4" fill="currentColor"/></svg>'
-  };
-  function notice(title, sub, kind, ttl) {
-    clearTimeout(state.noticeTimer);
-    kind = kind || 'load';
-    $('nt-icon').innerHTML = NT_ICON[kind] || NT_ICON.load;
-    $('nt-title').textContent = title || '';
-    $('nt-sub').textContent = sub || '';
-    var card = $('nt-card');
-    card.classList.remove('hidden');
-    card.classList.toggle('hlk-notice--ok', kind === 'ok');
-    card.classList.toggle('hlk-notice--err', kind === 'err');
-    state.noticeTimer = ttl > 0 ? setTimeout(hideNotice, ttl) : null;
+  /* ---------------------------------------------------------------- 開檔 */
+  function setLoading(on, name) {
+    S.loading = on;
+    $('#openBtn').disabled = on; $('#pathOpen').disabled = on;
+    if (drop) drop.setBusy(on || S.uploading);
+    if (on) {
+      if (S.loadToast) S.loadToast.update('正在開啟 ' + name + '…（大檔要解壓縮，約需數秒）', { kind: 'load', ttl: 0, closable: false });
+      else S.loadToast = tbToast('正在開啟 ' + name + '…（大檔要解壓縮，約需數秒）', { kind: 'load', ttl: 0, closable: false });
+    } else if (S.loadToast) { S.loadToast.close(); S.loadToast = null; }
   }
-  function hideNotice() {
-    clearTimeout(state.noticeTimer);
-    state.noticeTimer = null;
-    $('nt-card').classList.add('hidden');
+  function openPath(path) {
+    path = String(path || '').trim().replace(/^"|"$/g, '');
+    if (!path) { tbToast('請輸入檔案路徑，或按資料夾按鈕選檔', { kind: 'warn' }); $('#pathIn').focus(); return; }
+    if (OPEN_EXTS.indexOf(extOf(path)) < 0) { tbToast('只能開 .hlkx／.hlk／.hlkp／.wtl 檔案', { kind: 'warn' }); return; }
+    if (S.loading || S.exporting) { tbToast(S.exporting ? '匯出進行中，完成後再換檔' : '正在開啟其他檔案，請稍候', { kind: 'warn' }); return; }
+    setLoading(true, baseName(path));
+    post('/api/open', { path: path }).then(function (res) {
+      if (!res.ok) { setLoading(false); tbToast('開不了 ' + baseName(path) + '：' + errMsg(res), { kind: 'danger', ttl: 10000 }); return; }
+      if (res.result && res.result.state === 'ready') { setLoading(false); refreshPkg(true); return; }
+      pollLoad();
+    }, function () { setLoading(false); tbToast('連不上本機服務，請確認 HLK Viewer 還開著', { kind: 'danger' }); });
   }
-
-  // ---------------------------------------------------------------- 開檔／關檔
-  function setOpenUi(busy, ready) {
-    $('btn-open').disabled = busy;
-    $('btn-close').disabled = busy;
-    $('btn-open').classList.toggle('tb-btn--primary', !busy);
-    $('btn-close').classList.toggle('hidden', !ready && !busy);
-    setBadge(busy ? '載入中…' : (ready ? '已載入' : '尚未載入'),
-             busy ? 'warn' : (ready ? 'ok' : ''));
-  }
-  function setBadge(text, kind) {
-    var b = $('state-badge');
-    b.textContent = text;
-    b.className = 'tb-badge' + (kind ? ' tb-badge--' + kind : '');
-  }
-  function openPkg() {
-    var path = $('path-input').value.trim().replace(/^"|"$/g, '');
-    if (!path) { toast('請輸入或以「瀏覽」選擇 .hlk/.hlkx/.hlkp/.wtl 檔案'); return; }
-    setOpenUi(true, false);
-    postJson('/api/open', { path: path }).then(function (res) {
-      if (!res.ok) { setOpenUi(false, false); notice('開啟失敗', res.error && res.error.message, 'err', 12000); return fail(res); }
-      notice('正在載入 HLK 檔案…', path.replace(/.*[\\/]/, ''), 'load', 0);
-      pollPkg();
-    }, function (e) { setOpenUi(false, false); notice('連不上伺服器', String(e), 'err', 12000); toast('連不上伺服器：' + e); });
-  }
-  function pollPkg() {
-    clearTimeout(state.loadTimer);
-    state.loadTimer = setTimeout(function () {
+  function pollLoad() {
+    setTimeout(function () {
       getJson('/api/pkg').then(function (res) {
         var r = res.result || {};
-        if (r.state === 'loading') { setOpenUi(true, false); pollPkg(); return; }
-        if (r.state === 'error') {
-          setOpenUi(false, false);
-          $('wtl-card').classList.add('hidden');   // 開封裝檔失敗: 不殘留 .wtl 單檔卡片
-          notice('載入失敗', String(r.error || '').split('\n')[0], 'err', 12000);
-          toast('載入失敗：' + String(r.error || '').split('\n')[0]);
-          return;
-        }
-        if (r.state === 'ready') {
-          notice('載入完成', r.path && r.path.replace(/.*[\\/]/, ''), 'ok', 2500);
-          applyPkg(r);
-          return;
-        }
-        setOpenUi(false, !!state.pkg);      // idle
-        hideNotice();
-      }, function () { setOpenUi(false, false); notice('連線中斷', '輪詢載入狀態失敗', 'err', 12000); });
-    }, 600);
+        if (r.state === 'loading') { pollLoad(); return; }
+        setLoading(false);
+        applyPkg(r, true);
+      }, function () { setLoading(false); tbToast('連線中斷，無法確認開檔結果', { kind: 'danger' }); });
+    }, 300);
   }
-  function closePkg() {
-    postJson('/api/close', {}).then(function (res) {
-      if (!res.ok) return fail(res);
-      state.pkg = null; state.sel = {}; state.projRows = null; state.chunkData = null;
-      state.pkgSeq++; state.chunkLoading = false; state.chunkErr = '';
-      hideNotice();
-      closePc();
-      $('ad-mask').classList.add('hidden');
-      $('list-card').classList.add('hidden');
-      $('wtl-card').classList.add('hidden');
-      $('chips').classList.add('hidden');
-      $('btn-close').classList.add('hidden');
-      $('file-label').textContent = '開啟 .hlk/.hlkx/.hlkp 以檢視側項與 Log（單一 .wtl 可直開預覽）';
-      $('empty').classList.remove('hidden');
-      setBadge('尚未載入', '');
-      state.ptab = 'runs';
-      syncPTabUi();
-      setModeUi();
+  function refreshPkg(fresh) {
+    return getJson('/api/pkg').then(function (res) {
+      var r = res.result || {};
+      if (r.state === 'loading') { setLoading(true, r.loadingName || ''); pollLoad(); return; }
+      applyPkg(r, fresh);
     });
   }
-  function applyPkg(r) {
-    closeRow();                              // 換檔時收掉舊 Log/錯誤彈窗, 避免打到已換掉的封裝
-    closePc();
-    $('ms-mask').classList.add('hidden');
-    $('ad-mask').classList.add('hidden');
-    state.pkg = r; state.sel = {}; state.projRows = null; state.chunkData = null;
-    state.pkgSeq++;                            // 作廢進行中的 /api/chunks 回應
-    state.chunkLoading = false; state.chunkErr = '';
-    setOpenUi(false, true);
-    $('empty').classList.add('hidden');
-    $('list-card').classList.remove('hidden');
-    $('btn-close').classList.remove('hidden');
-    $('file-label').textContent = r.path;
-    if (r.kind === 'wtl') {                    // 獨立 .wtl 單檔模式（v1.2.7）
-      $('list-card').classList.add('hidden');
-      $('chips').classList.add('hidden');
-      $('wtl-label').textContent = r.path + '（' + humanSize(r.size || 0) + '）';
-      $('wtl-dl').href = '/api/wtl?dl=1';
-      $('wtl-card').classList.remove('hidden');
-      setModeUi();
-      openWtlPc();                             // 開檔即直接預覽
+  function applyPkg(r, fresh) {
+    if (r.failed && r.failed.seq > S.failSeq) {
+      S.failSeq = r.failed.seq;
+      if (fresh) tbToast('開不了 ' + baseName(r.failed.path) + '：' + r.failed.message + (r.state === 'ready' ? '（原本的檔案仍開著）' : ''), { kind: 'danger', ttl: 12000 });
+    }
+    if (r.state !== 'ready') {
+      S.pkg = null; S.seq++;
+      show('v-empty'); loadRecent();
       return;
     }
-    $('wtl-card').classList.add('hidden');
-    var s = r.summary || {};
-    var chips;
-    if (r.kind === 'project') {
-      state.ptab = 'runs';
-      syncPTabUi();
-      state.sort = { key: 'time', dir: -1 };
-      var info = r.info || {}, pi = info.package || {}, targets = info.targets || [];
-      chips = [
-        ['專案', r.project || r.name, 'accent'],
-        ['Package', (pi.type || '?') + (pi.kit ? ' · Kit ' + pi.kit : ''), ''],
-        ['Target', targets.map(function (t) { return t.name; }).join(', ') || '—', ''],
-        ['執行次數', s.run, ''],
-        ['Passed', s.pass, 'ok'],
-        ['Failed', s.fail, s.fail ? 'danger' : ''],
-        ['錯誤', s.errors, s.errors ? 'warn' : '']
-      ];
-      (info.instances || []).forEach(function (inst, k) {
-        if (!inst.status) return;
-        chips.push(['Instance ' + (k + 1), inst.status + '（Features ' + inst.features.length + '）',
-                    inst.status === 'Fail' ? 'danger' : (inst.status === 'Pass' ? 'ok' : '')]);
-      });
-    } else {
-      if (state.ptab !== 'runs') { state.ptab = 'runs'; syncPTabUi(); }   // .hlkp 殘留的錯誤/串流視圖不適用於測試計畫檔
-      if (['status', 'name', 'feature', 'machine', 'start', 'end', 'logs'].indexOf(state.sort.key) < 0)
-        state.sort = { key: 'name', dir: 1 };   // project 殘留的 sort key 對 results 無效
-      chips = [
-        ['專案', r.project || r.name, 'accent'],
-        ['測試項', s.total, ''],
-        ['已執行', s.run, ''],
-        ['PASS', s.pass, 'ok'],
-        ['FAIL', s.fail, s.fail ? 'danger' : ''],
-        ['未執行', s.notrun, ''],
-        ['Log', s.nlogs, '']
-      ];
+    var same = S.pkg && S.pkg.path === r.path && S.pkg.kind === r.kind && !fresh;
+    if (S.pkg && S.pkg.path === r.path && S.pkg.kind === r.kind && S.pkg.mtime === r.mtime && !fresh) return;
+    var changed = !S.pkg || S.pkg.path !== r.path;
+    S.pkg = r; S.seq++;
+    if (changed && !same) {
+      S.sel = {}; S.cur = null; S.f = '*'; S.q = ''; S.mach = '';
+      S.err.cur = 0; S.err.q = ''; S.run.f = '*'; S.run.q = ''; S.ch = { f: '*', data: null, loading: false, error: '' };
+      $('#q').value = ''; $('#errQ').value = ''; $('#runQ').value = '';
+      if (fresh) tbToast('已開啟 ' + r.name, { kind: 'ok', ttl: 2500 });
     }
-    $('chips').innerHTML = chips.map(function (c) {
-      return '<span class="tb-badge' + (c[2] ? ' tb-badge--' + c[2] : '') + '">' +
-             esc(c[0]) + '：' + esc(String(c[1] == null ? '-' : c[1])) + '</span>';
-    }).join('');
-    $('chips').classList.remove('hidden');
-    setModeUi();
-    if (r.kind !== 'project') {
-      getJson('/api/export').then(function (res) {
-        if (res.ok && res.result && res.result.defaultOutdir)
-          $('outdir-input').placeholder = res.result.defaultOutdir;
-      });
-    }
-    render();
+    if (r.kind === 'results') { renderResultsShell(); show('v-results'); }
+    else if (r.kind === 'project') { renderProject(); show('v-project'); }
+    else { renderWtl(); show('v-wtl'); }
+    loadRecent();
   }
-
-  // ---------------------------------------------------------------- 結果／專案模式切換
-  function setModeUi() {
-    var prj = !!(state.pkg && state.pkg.kind === 'project');
-    // 「錯誤／Log 串流」分頁只對 .hlkp 專案檔有意義（原 tb-seg 三選一改為分頁列）
-    $('ptab-errors').classList.toggle('hidden', !prj);
-    $('ptab-chunks').classList.toggle('hidden', !prj);
-    $('f-run-label').classList.toggle('hidden', prj);
-    $('tb-export-row').classList.toggle('hidden', prj);
-    $('thead-res').classList.toggle('hidden', prj);
-    $('thead-prj').classList.toggle('hidden', !prj || state.ptab !== 'runs');
-    $('thead-err').classList.toggle('hidden', !prj || state.ptab !== 'errors');
-    $('thead-chunk').classList.toggle('hidden', !prj || state.ptab !== 'chunks');
-    $('f-search').placeholder = prj
-      ? (state.ptab === 'chunks' ? '搜尋來源／機器／時間…' : '搜尋測試項／機器／訊息…')
-      : '搜尋側項名稱／機器／功能…';
-    setStatusOptions();
-  }
-  function setStatusOptions() {
-    var sel = $('f-status');
-    var prj = !!(state.pkg && state.pkg.kind === 'project');
-    if (prj && state.ptab === 'runs') {
-      sel.innerHTML = '<option value="">全部狀態</option>' +
-                      '<option value="Passed">Passed</option>' +
-                      '<option value="Failed">Failed</option>';
-    } else if (prj && state.ptab === 'errors') {
-      sel.innerHTML = '<option value="">全部類型</option>' +
-                      '<option value="Error">Error</option>' +
-                      '<option value="Failure">Failure</option>';
-    } else if (prj) {
-      sel.innerHTML = '<option value="">全部類型</option>' +
-                      '<option value="wtl">測試 Log（WTL）</option>' +
-                      '<option value="comm">通訊訊息</option>' +
-                      '<option value="other">其他</option>';
-    } else {
-      sel.innerHTML = '<option value="">全部狀態</option><option value="1">PASS</option>' +
-                      '<option value="2">FAIL</option><option value="0">未執行</option>';
-    }
-    sel.value = '';
-  }
-  function setPTab(p) {
-    if (state.ptab === p) return;
-    state.ptab = p;
-    syncPTabUi();
-    state.sort = { key: p === 'chunks' ? 'id' : 'time', dir: -1 };
-    setModeUi();
-    if (p === 'chunks' && !state.chunkData && !state.chunkLoading) loadChunks();
-    render();
-  }
-  // 分頁列（tb-tab）與 state.ptab 同步（與 Build Runner／Git Ref Manager 同用 is-active）
-  function syncPTabUi() {
-    var p = state.ptab;
-    $('ptab-runs').classList.toggle('is-active', p === 'runs');
-    $('ptab-errors').classList.toggle('is-active', p === 'errors');
-    $('ptab-chunks').classList.toggle('is-active', p === 'chunks');
-  }
-  function runBadge(st) {
-    if (st === 'Passed') return '<span class="tb-badge tb-badge--ok">Passed</span>';
-    if (st === 'Failed' || st === 'Fail') return '<span class="tb-badge tb-badge--danger">' + esc(st) + '</span>';
-    return '<span class="tb-badge tb-badge--warn">' + esc(st || '?') + '</span>';
-  }
-  function fmtDur(sec) {
-    sec = +sec || 0;
-    if (sec < 60) return sec + 's';
-    if (sec < 3600) return Math.floor(sec / 60) + 'm' + (sec % 60 ? (sec % 60) + 's' : '');
-    return Math.floor(sec / 3600) + 'h' + Math.floor((sec % 3600) / 60) + 'm';
-  }
-  function filteredProj() {
-    var isRuns = state.ptab === 'runs';
-    var src = (isRuns ? state.pkg.runs : state.pkg.errors) || [];
-    var st = $('f-status').value;
-    var q = $('f-search').value.trim().toLowerCase();
-    var rows = src.filter(function (r) {
-      if (st) {
-        if (isRuns) {
-          // runBadge/summary 相容 'Fail', 篩選也一併接受
-          var ok = st === 'Failed' ? (r.status === 'Failed' || r.status === 'Fail')
-                                   : r.status === st;
-          if (!ok) return false;
-        } else if (r.type !== st) {
-          return false;
-        }
-      }
-      if (q) {
-        var hay = (isRuns ? r.job + ' ' + r.target + ' ' + r.status
-                          : r.type + ' ' + r.message + ' ' + (r.source || '') + ' ' +
-                            (r.machine || '') + ' ' + (r.job || '')).toLowerCase();
-        if (hay.indexOf(q) < 0) return false;
-      }
-      return true;
-    });
-    var k = state.sort.key, d = state.sort.dir;
-    rows.sort(function (a, b) {
-      var x = a[k], y = b[k];
-      if (typeof x !== 'number' || typeof y !== 'number') {
-        x = String(x == null ? '' : x).toLowerCase();
-        y = String(y == null ? '' : y).toLowerCase();
-      }
-      return (x < y ? -1 : x > y ? 1 : 0) * d;
-    });
-    return rows;
-  }
-  function renderProject() {
-    if (state.ptab === 'chunks') { renderChunks(); return; }
-    var rows = filteredProj();
-    state.projRows = rows;
-    var isRuns = state.ptab === 'runs';
-    var html = rows.map(function (r, idx) {
-      if (isRuns) {
-        return '<tr data-k="' + idx + '">' +
-          '<td class="tb-mono tb-small">' + esc(r.time || '—') + '</td>' +
-          '<td>' + runBadge(r.status) + '</td>' +
-          '<td class="hlk-name" title="' + esc(r.job) + '">' + esc(r.job) + '</td>' +
-          '<td>' + esc(r.target || '—') + '</td>' +
-          '<td class="hnum tb-small">' + fmtDur(r.duration) + '</td>' +
-          '<td>' + (r.bugcheck ? '<span class="tb-badge tb-badge--danger">' + esc(r.bugcheck) + '</span>' : '—') + '</td>' +
-          '</tr>';
-      }
-      return '<tr class="hlk-errrow" data-k="' + idx + '" title="點擊看完整訊息">' +
-        '<td class="tb-mono tb-small">' + esc(r.time || '—') + '</td>' +
-        '<td><span class="tb-badge tb-badge--' + (r.type === 'Failure' ? 'warn' : 'danger') + '">' +
-        esc(r.type) + '</span></td>' +
-        '<td class="tb-small">' + (r.source ? '<span class="tb-badge">' + esc(r.source) + '</span> ' : '') +
-        '<span class="tb-muted">' + esc(r.machine || '—') + '</span></td>' +
-        '<td class="hlk-errmsg">' + esc(r.message) + '</td>' +
-        '</tr>';
-    }).join('');
-    var total = ((isRuns ? state.pkg.runs : state.pkg.errors) || []).length;
-    $('tbody').innerHTML = html ||
-      '<tr><td colspan="' + (isRuns ? 6 : 4) + '" class="tb-muted" style="text-align:center;padding:18px">（無符合篩選條件的資料）</td></tr>';
-    $('row-count').textContent = rows.length + ' / ' + total + ' 筆';
-    document.querySelectorAll('th.sortable').forEach(function (th) {
-      th.classList.toggle('sorted', th.dataset.sort === state.sort.key);
-      th.dataset.dir = th.dataset.sort === state.sort.key ? (state.sort.dir > 0 ? 'asc' : 'desc') : '';
-    });
-  }
-  // ---------------------------------------------------------------- Log 串流（.hlkp streamdata chunks）
-  function loadChunks() {
-    var seq = state.pkgSeq;                    // 綁定封裝世代: 換檔／關檔後的舊回應一律丟棄
-    state.chunkLoading = true; state.chunkErr = '';
-    getJson('/api/chunks').then(function (res) {
-      if (seq !== state.pkgSeq) return;
-      state.chunkLoading = false;
-      if (!res.ok)
-        state.chunkErr = (res.error && (res.error.message || res.error.code)) || '不明錯誤';
-      else
-        state.chunkData = (res.result && res.result.chunks) || [];
-      if (state.pkg && state.ptab === 'chunks') render();
-    }, function () {
-      if (seq !== state.pkgSeq) return;
-      state.chunkLoading = false;
-      state.chunkErr = '連不上伺服器';
-      if (state.pkg && state.ptab === 'chunks') render();
-    });
-  }
-  function filteredChunks() {
-    var rows = (state.chunkData || []).filter(function (c) {
-      var st = $('f-status').value;
-      if (st && c.kind !== st) return false;
-      var q = $('f-search').value.trim().toLowerCase();
-      if (q && (c.exe + ' ' + c.machine + ' ' + c.time).toLowerCase().indexOf(q) < 0) return false;
-      return true;
-    });
-    var k = state.sort.key, d = state.sort.dir;
-    rows.sort(function (a, b) {
-      var x = a[k], y = b[k];
-      if (typeof x !== 'number' || typeof y !== 'number') {
-        x = String(x == null ? '' : x).toLowerCase();
-        y = String(y == null ? '' : y).toLowerCase();
-      }
-      return (x < y ? -1 : x > y ? 1 : 0) * d;
-    });
-    return rows;
-  }
-  var CHUNK_KIND = {
-    wtl: ['WTL', 'accent', 'WTT-Logger 測試 log（同 Te.wtl 格式）'],
-    comm: ['Comm', 'warn', 'Controller 通訊訊息（含 Log 分享路徑）'],
-    other: ['其他', '', '']
-  };
-  function renderChunks() {
-    var head = '<tr><td colspan="6" class="tb-muted" style="text-align:center;padding:18px">';
-    if (state.chunkErr) {
-      $('tbody').innerHTML = head + '掃描 Log 串流失敗：' + esc(state.chunkErr) +
-        '　<button class="tb-btn tb-btn--sm tb-btn--ghost btn-chunk-retry">重試</button></td></tr>';
-      $('row-count').textContent = '';
-      return;
-    }
-    if (!state.chunkData) {
-      $('tbody').innerHTML = head + (state.chunkLoading ? '掃描 Log 串流中…' : '') + '</td></tr>';
-      $('row-count').textContent = '';
-      if (!state.chunkLoading) loadChunks();
-      return;
-    }
-    var rows = filteredChunks();
-    var html = rows.map(function (c) {
-      var k = CHUNK_KIND[c.kind] || CHUNK_KIND.other;
-      var srcTxt = (c.exe || '') + (c.machine ? (c.exe ? ' @ ' : '') + c.machine : '');
-      return '<tr data-c="' + esc(c.id) + '" title="' + esc(k[2] || '點擊預覽') + '">' +
-        '<td class="hnum tb-mono tb-small">' + esc(c.id) + '</td>' +
-        '<td><span class="tb-badge' + (k[1] ? ' tb-badge--' + k[1] : '') + '">' + k[0] + '</span></td>' +
-        '<td class="hlk-name" title="' + esc(srcTxt) + '">' + (srcTxt ? esc(srcTxt) : '—') + '</td>' +
-        '<td class="tb-mono tb-small">' + esc(c.time || '—') + '</td>' +
-        '<td class="hnum tb-small">' + humanSize(c.size) + '</td>' +
-        '<td><button class="tb-btn tb-btn--sm tb-btn--ghost btn-chunk-pv" data-c="' + esc(c.id) + '">預覽</button></td>' +
-        '</tr>';
-    }).join('');
-    $('tbody').innerHTML = html || head + '（無符合篩選條件的資料）</td></tr>';
-    $('row-count').textContent = rows.length + ' / ' + state.chunkData.length + ' 條';
-    document.querySelectorAll('th.sortable').forEach(function (th) {
-      th.classList.toggle('sorted', th.dataset.sort === state.sort.key);
-      th.dataset.dir = th.dataset.sort === state.sort.key ? (state.sort.dir > 0 ? 'asc' : 'desc') : '';
-    });
-  }
-  function openPc(cid) {
-    var c = (state.chunkData || []).filter(function (g) { return g.id === cid; })[0] || {};
-    $('pc-title').textContent = 'Log chunk ' + cid + '（' + (c.kind || '?') + '）';
-    $('pc-frame').src = '/api/pchunk?c=' + cid;
-    $('pc-dl').href = '/api/pchunk?c=' + cid + '&dl=1';
-    $('pc-dl').classList.remove('hidden');
-    $('pc-dl-htm').href = '/api/pchunk?c=' + cid + '&dl=htm';
-    $('pc-note').textContent =
-      [c.exe, c.machine, c.time, humanSize(c.size || 0)].filter(Boolean).join('　·　');
-    $('pc-mask').classList.remove('hidden');
-  }
-  // 獨立 .wtl 單檔模式：同一個預覽彈窗, 但來源是 /api/wtl（原始檔在使用者手上, 不收原始檔）
-  function openWtlPc() {
-    $('pc-title').textContent = 'WTL 預覽：' + (state.pkg ? state.pkg.name : '');
-    $('pc-frame').src = '/api/wtl';
-    $('pc-dl').classList.add('hidden');
-    $('pc-dl-htm').href = '/api/wtl?dl=1';
-    $('pc-note').textContent = '獨立 .wtl（無 test config 脈絡, 為 Complete Test Log 單頁）';
-    $('pc-mask').classList.remove('hidden');
-  }
-  function closePc() {
-    $('pc-mask').classList.add('hidden');
-    $('pc-frame').src = 'about:blank';
-  }
-
-  function showError(r) {
-    $('ms-title').textContent = (r.type || 'Error') + '　';
-    $('ms-title').insertAdjacentHTML('beforeend',
-      '<span class="tb-badge tb-badge--danger">' + esc(r.time || '') + '</span>');
-    var meta = [];
-    if (r.source) meta.push('來源：' + r.source);
-    if (r.machine) meta.push('機器：' + r.machine);
-    if (r.job) meta.push('工作：' + r.job);
-    $('ms-meta').textContent = meta.join('　·　');
-    $('ms-meta').classList.toggle('hidden', !meta.length);
-    $('ms-body').textContent = r.message || '（無訊息）';
-    $('ms-note').textContent = '時間：' + (r.time || '—');
-    $('ms-mask').classList.remove('hidden');
-  }
-
-  // ---------------------------------------------------------------- 清單
-  function filtered() {
-    if (!state.pkg || state.pkg.kind !== 'results') return [];
-    var st = $('f-status').value;
-    var q = $('f-search').value.trim().toLowerCase();
-    var runOnly = $('f-run').checked;
-    var rows = state.pkg.tests.filter(function (t) {
-      if (runOnly && !t.run) return false;
-      if (st === '0' && t.run) return false;
-      if (st === '1' && !(t.run && t.status === 1)) return false;
-      if (st === '2' && !(t.run && t.status === 2)) return false;
-      if (q) {
-        var hay = (t.name + ' ' + t.machine + ' ' + t.features.join(' ')).toLowerCase();
-        if (hay.indexOf(q) < 0) return false;
-      }
-      return true;
-    });
-    var k = state.sort.key, d = state.sort.dir;
-    rows.sort(function (a, b) {
-      var x, y;
-      if (k === 'status') { x = a.run ? a.status : -1; y = b.run ? b.status : -1; }
-      else if (k === 'logs') { x = a.logs.length; y = b.logs.length; }
-      else if (k === 'feature') { x = a.features.join(','); y = b.features.join(','); }
-      else { x = a[k] || ''; y = b[k] || ''; }
-      return (x < y ? -1 : x > y ? 1 : 0) * d || (a.name < b.name ? -1 : 1);
-    });
-    return rows;
-  }
-  function statusBadge(t) {
-    if (!t.run) return '<span class="tb-badge">未執行</span>';
-    if (t.status === 1) return '<span class="tb-badge tb-badge--ok">PASS</span>';
-    if (t.status === 2) return '<span class="tb-badge tb-badge--danger">FAIL</span>';
-    return '<span class="tb-badge">' + esc(t.statusText || '?') + '</span>';
-  }
-  function render() {
-    if (!state.pkg) return;
-    if (state.pkg.kind === 'wtl') return;      // 單檔模式無清單可畫
-    if (state.pkg.kind === 'project') { renderProject(); return; }
-    var rows = filtered();
-    var html = rows.map(function (t) {
-      var ck = t.run && t.te
-        ? '<input type="checkbox" class="ck-row" data-i="' + t.i + '"' + (state.sel[t.i] ? ' checked' : '') + '>'
-        : '<input type="checkbox" disabled title="無 Te.wtl 或未執行">';
-      return '<tr data-i="' + t.i + '"' + (state.sel[t.i] ? ' class="hlk-sel"' : '') + '>' +
-        '<td class="hck">' + ck + '</td>' +
-        '<td>' + statusBadge(t) + '</td>' +
-        '<td class="hlk-name" title="' + esc(t.name) + '">' + esc(t.name) + '</td>' +
-        '<td class="tb-muted hlk-feat" title="' + esc(t.features.join(', ')) + '">' + esc(t.features.join(', ') || '—') + '</td>' +
-        '<td>' + esc(t.machine || '—') + '</td>' +
-        '<td class="tb-mono tb-small">' + esc(t.start || '—') + '</td>' +
-        '<td class="tb-mono tb-small">' + esc(t.end || '—') + '</td>' +
-        '<td class="hnum">' + (t.run ? t.logs.length : '—') + '</td>' +
-        '<td>' + (t.te ? '<button class="tb-btn tb-btn--sm tb-btn--ghost btn-te" data-i="' + t.i + '">預覽</button>' : '') + '</td>' +
-        '</tr>';
-    }).join('');
-    $('tbody').innerHTML = html || '<tr><td colspan="9" class="tb-muted" style="text-align:center;padding:18px">（無符合篩選條件的測試項）</td></tr>';
-    $('row-count').textContent = rows.length + ' / ' + state.pkg.tests.length + ' 項';
-    updateSelCount();
-    document.querySelectorAll('th.sortable').forEach(function (th) {
-      th.classList.toggle('sorted', th.dataset.sort === state.sort.key);
-      th.dataset.dir = th.dataset.sort === state.sort.key ? (state.sort.dir > 0 ? 'asc' : 'desc') : '';
-    });
-  }
-  function updateSelCount() {
-    var n = Object.keys(state.sel).length;
-    $('sel-count').textContent = n;
-    $('btn-export').disabled = !n || state.exporting;
-  }
-  function selectVisible(pred, replace) {
-    if (replace) state.sel = {};
-    filtered().forEach(function (t) {
-      if (t.run && t.te && (!pred || pred(t))) state.sel[t.i] = true;
-    });
-    render();
-  }
-
-  // ---------------------------------------------------------------- 匯出
-  function startExport(mode, items) {
-    var outdir = $('outdir-input').value.trim().replace(/^"|"$/g, '');
-    state.exporting = true;
-    $('btn-export').disabled = true;
-    $('ex-mask').classList.remove('hidden');
-    $('ex-running').classList.remove('hidden');
-    $('ex-done').classList.add('hidden');
-    $('ex-index').classList.add('hidden');
-    $('ex-bar').style.width = '0%';
-    $('ex-count').textContent = '0 / ' + items.length;
-    $('ex-current').textContent = '';
-    postJson('/api/export', { mode: mode, items: items, outdir: outdir || undefined })
-      .then(function (res) {
-        if (!res.ok) {
-          state.exporting = false;
-          updateSelCount();
-          $('ex-mask').classList.add('hidden');
-          return fail(res);
-        }
-        pollExport();
-      }, function () {
-        state.exporting = false;
-        updateSelCount();
-        $('ex-mask').classList.add('hidden');
-        toast('連不上伺服器（匯出未開始）');
-      });
-  }
-  function pollExport() {
-    clearInterval(state.exTimer);
-    state.exTimer = setInterval(function () {
-      getJson('/api/export').then(function (res) {
-        var j = res.result || {};
-        if (j.state === 'running') {
-          var pct = j.n ? Math.round(100 * j.i / j.n) : 0;
-          $('ex-bar').style.width = pct + '%';
-          $('ex-count').textContent = j.i + ' / ' + j.n;
-          $('ex-current').textContent = j.current || '';
-          return;
-        }
-        clearInterval(state.exTimer);
-        state.exporting = false;
-        updateSelCount();
-        $('ex-running').classList.add('hidden');
-        $('ex-done').classList.remove('hidden');
-        $('ex-dir').textContent = j.outdir || '';
-        if (j.state === 'done') {
-          var r = j.result || {};
-          $('ex-result').textContent = '完成';
-          $('ex-result').className = 'tb-badge tb-badge--ok';
-          $('ex-summary').textContent = '已匯出 ' + r.count + ' 個 Log' +
-            (r.errors && r.errors.length ? '，' + r.errors.length + ' 筆失敗' : '');
-          var errs = $('ex-errors');
-          errs.innerHTML = (r.errors || []).map(function (e) {
-            return '<li class="tb-small">' + esc(typeof e === 'string' ? e : (e.name + '：' + e.error)) + '</li>';
-          }).join('');
-          errs.classList.toggle('hidden', !(r.errors || []).length);
-          if (r.indexUrl) {
-            $('ex-index').href = r.indexUrl;
-            $('ex-index').classList.remove('hidden');
-          }
-          toast('匯出完成', true);
-        } else {
-          $('ex-result').textContent = '失敗';
-          $('ex-result').className = 'tb-badge tb-badge--danger';
-          $('ex-summary').textContent = j.error || '匯出發生錯誤';
-        }
-      }, function () {
-        // 一次網路錯誤不重試：明確結束, 免得匯出狀態永久卡住
-        clearInterval(state.exTimer);
-        state.exporting = false;
-        updateSelCount();
-        $('ex-running').classList.add('hidden');
-        $('ex-done').classList.remove('hidden');
-        $('ex-result').textContent = '失敗';
-        $('ex-result').className = 'tb-badge tb-badge--danger';
-        $('ex-summary').textContent = '輪詢匯出狀態失敗（伺服器可能已重啟）';
-      });
-    }, 500);
-  }
-
-  // ------------------------------------------------ 所有類型 Log 匯出（跨側項, 對照 GUI「Log→進階」）
-  var AD_RENDER_CAP = 3000;   // 彈窗 DOM 顯示上限（極大封裝防卡頓; 匯出上限另由伺服器把關 2000）
-  var adItems = {};           // 'i:l' -> {i, l, name}（給「只選 .wtl/.html」判斷副檔名）
-  function buildAdList() {
-    var q = $('ad-search').value.trim().toLowerCase();
-    var html = [], n = 0, trunc = false;
-    adItems = {};
-    filtered().forEach(function (t) {
-      if (trunc) return;
-      var logs = t.logs.filter(function (l) {
-        if (!q) return true;
-        return (t.name + ' ' + l.name + ' ' + (l.task || '')).toLowerCase().indexOf(q) >= 0;
-      });
-      if (!logs.length) return;
-      html.push('<div class="hlk-ad-group">' + esc(t.name) + '</div>');
-      logs.forEach(function (l) {
-        if (n >= AD_RENDER_CAP) { trunc = true; return; }
-        var k = t.i + ':' + l.l;
-        n++;
-        adItems[k] = { i: t.i, l: l.l, name: l.name };
-        html.push('<label class="hlk-ad-item"><input type="checkbox" class="ad-ck" data-k="' + k +
-          '"' + (state.adSel[k] ? ' checked' : '') + '>' +
-          '<span class="hlk-ad-name" title="' + esc(l.name) + '">' + esc(l.name) + '</span>' +
-          '<span class="tb-muted tb-small">' + esc(l.task || '—') + ' · ' + humanSize(l.size) + '</span></label>');
-      });
-    });
-    $('ad-list').innerHTML = html.join('') ||
-      '<p class="tb-muted" style="text-align:center;padding:16px">（無符合條件的 Log）</p>';
-    var tr = $('ad-trunc');
-    tr.textContent = trunc ? 'Log 超過顯示上限 ' + AD_RENDER_CAP + ' 筆，請用上方過濾縮小範圍' : '';
-    tr.classList.toggle('hidden', !trunc);
-    updateAdCount();
-  }
-  function updateAdCount() {
-    var n = Object.keys(state.adSel).length;
-    $('ad-count').textContent = n;
-    $('ad-export').disabled = !n;
-  }
-  // 預設勾選集只作用「目前已顯示」項目; 被過濾掉的既有勾選保留（所見≠所送的隱藏項仍會匯出）。
-  function adSetChecks(pred) {                    // pred(entry)->bool; 無 pred = 顯示項目全選
-    $('ad-list').querySelectorAll('.ad-ck').forEach(function (c) {
-      var k = c.dataset.k;
-      var on = !pred || !!pred(adItems[k] || {});
-      c.checked = on;
-      if (on) state.adSel[k] = true; else delete state.adSel[k];
-    });
-    updateAdCount();
-  }
-  function openAd() {
-    if (!state.pkg || state.pkg.kind !== 'results') return;
-    state.adSel = {};
-    $('ad-search').value = '';
-    buildAdList();
-    $('ad-mask').classList.remove('hidden');
-  }
-  function closeAd() { $('ad-mask').classList.add('hidden'); }
-  function adSubmit() {
-    var items = Object.keys(state.adSel).map(function (k) {
-      var p = k.split(':');
-      return { i: +p[0], l: +p[1] };
-    });
-    if (!items.length) return;
-    if (items.length > 2000) { toast('項目超過 2000 筆，請縮小勾選範圍'); return; }
-    closeAd();
-    startExport('all', items);
-  }
-
-  // ---------------------------------------------------------------- 單項彈窗
-  function openRow(i) {
-    var t = state.pkg.tests[i];
-    if (!t) return;
-    state.rowTest = t;
-    state.rmScroll = 0;                        // 新側項從頭看
-    $('rm-title').textContent = t.name + '　';
-    $('rm-title').insertAdjacentHTML('beforeend', statusBadge(t));
-    $('rm-tbody').innerHTML = t.logs.map(function (l) {
-      var btn = l.pv
-        ? '<button class="tb-btn tb-btn--sm btn-preview" data-l="' + l.l + '">預覽</button>'
-        : '<button class="tb-btn tb-btn--sm tb-btn--ghost btn-dl" data-l="' + l.l + '" title="二進位檔：下載">下載</button>';
-      return '<tr><td class="hlk-name" title="' + esc(l.name) + '">' + esc(l.name) + '</td>' +
-        '<td class="tb-muted" title="' + esc(l.task || '') + '">' + esc(l.task || '—') +
-        '</td><td class="hnum tb-small">' + humanSize(l.size) + '</td>' +
-        '<td>' + btn + '</td></tr>';
-    }).join('') || '<tr><td colspan="4" class="tb-muted" style="text-align:center;padding:14px">（無 Log）</td></tr>';
-    showRowList();
-    $('rm-export').disabled = !t.logs.length;
-    $('row-mask').classList.remove('hidden');
-  }
-  function humanSize(n) {
-    if (!n) return '0 B';
-    var u = ['B', 'KB', 'MB', 'GB'], k = 0;
-    while (n >= 1024 && k < 3) { n /= 1024; k++; }
-    return (k === 0 ? n : n.toFixed(1)) + ' ' + u[k];
-  }
-  function showRowList() {
-    var body = document.querySelector('#row-mask .hlk-modal__body');
-    $('rm-list').classList.remove('hidden');
-    body.scrollTop = state.rmScroll;           // 還原清單捲動位置（隱藏時會被歸零）
-    $('rm-preview').classList.add('hidden');
-    $('rm-back').classList.add('hidden');
-    $('rm-frame').src = 'about:blank';
-    $('rm-note').textContent = '';
-    $('rm-dl').classList.add('hidden');
-  }
-  function previewLog(l) {
-    var t = state.rowTest;
-    var url = '/api/log?i=' + t.i + '&l=' + l;
-    var log = t.logs.filter(function (g) { return g.l === +l; })[0] || {};
-    if (!log.pv) { window.open(url, '_blank'); return; }   // 二進位: 伺服端回 attachment
-    state.rmScroll = document.querySelector('#row-mask .hlk-modal__body').scrollTop;
-    $('rm-list').classList.add('hidden');
-    $('rm-preview').classList.remove('hidden');
-    $('rm-back').classList.remove('hidden');
-    $('rm-frame').src = url;
-    $('rm-note').textContent = log.name || '';
-    var dl = $('rm-dl');
-    dl.href = url + '&dl=1';                               // 下載轉換後的 .htm
-    dl.classList.remove('hidden');
-  }
-  function closeRow() {
-    $('row-mask').classList.add('hidden');
-    $('rm-frame').src = 'about:blank';
-  }
-
-  // ---------------------------------------------------------------- 檔案挑選（ui-kit tb-dirpicker／/api/browse）
-  function bdOpen() {
-    var p = $('path-input').value.trim().replace(/^"|"$/g, '');
-    TbDirPicker.open({
-      title: '瀏覽 HLK 檔案',
-      mode: 'file',
-      extensions: ['.hlk', '.hlkx', '.hlkp', '.wtl'],
-      start: p,
-      fetchDir: function (path) {
-        return getJson('/api/browse?path=' + encodeURIComponent(path || '')).then(function (res) {
-          if (!res.ok) {
-            throw new Error((res.error && (res.error.message || res.error.code)) || '瀏覽失敗');
-          }
-          return res.result || {};
-        });
-      },
-    }).then(function (picked) {
-      if (!picked) return;
-      $('path-input').value = picked;
-      openPkg();
+  function closeFile() {
+    if (S.exporting) { tbToast('匯出進行中，完成後再關閉', { kind: 'warn' }); return; }
+    post('/api/close', {}).then(function (res) {
+      if (!res.ok) { tbToast(errMsg(res, '無法關閉檔案'), { kind: 'danger' }); return; }
+      S.pkg = null; S.seq++; show('v-empty'); loadRecent();
     });
   }
 
-  // ---------------------------------------------------------------- 拖曳上傳（/api/upload）
-  function hasFiles(e) {
-    return e.dataTransfer &&
-           Array.prototype.indexOf.call(e.dataTransfer.types || [], 'Files') >= 0;
+  /* 選檔（/api/browse）*/
+  function fetchDir(dirsOnly) {
+    return function (path) {
+      return getJson('/api/browse?path=' + encodeURIComponent(path || '') + (dirsOnly ? '&dirs=1' : '')).then(function (res) {
+        if (!res.ok) return { error: errMsg(res, '無法讀取這個資料夾') };
+        return res.result || {};
+      }, function () { return { error: '連不上本機服務' }; });
+    };
   }
+  function startDir(p) { p = String(p || '').trim().replace(/^"|"$/g, ''); return /\.[^\\/]+$/.test(p) ? p.replace(/[\\/][^\\/]*$/, '') : p; }
+  function pickFile() {
+    var start = startDir($('#pathIn').value || (S.pkg && !S.pkg.upload ? S.pkg.path : ''));
+    TbDirPicker.open({ title: '開啟 HLK 檔案', mode: 'file', extensions: OPEN_EXTS, start: start, fetchDir: fetchDir(false) })
+      .then(function (p) { if (p) { $('#pathIn').value = p; openPath(p); } });
+  }
+
+  /* 拖放上傳（/api/upload）*/
+  var drop = null;
   function uploadFile(f) {
-    if (!/\.(hlk|hlkx|hlkp|wtl)$/i.test(f.name || '')) {
-      $('drop-mask').classList.add('hidden');
-      toast('僅接受 .hlk/.hlkx/.hlkp/.wtl 檔案（拖曳的是：' + (f.name || '未知檔案') + '）');
-      return;
-    }
-    if (f.size > 4 * 1024 * 1024 * 1024 || f.size <= 0) {   // 與伺服器 UPLOAD_MAX 一致
-      $('drop-mask').classList.add('hidden');
-      toast('檔案大小不合法（需 0 < size ≤ 4 GB）：' + f.name);
-      return;
-    }
-    state.uploading = true;
-    $('drop-text').textContent = '上傳中：' + f.name + '（' + humanSize(f.size) + '）';
-    $('drop-prog-wrap').classList.remove('hidden');
-    $('drop-bar').style.width = '0%';
-    $('drop-note').textContent = '';
+    if (OPEN_EXTS.indexOf(extOf(f.name)) < 0) { tbToast('只能開 .hlkx／.hlk／.hlkp／.wtl 檔案（拖進來的是 ' + f.name + '）', { kind: 'warn' }); return; }
+    if (!(f.size > 0) || f.size > UPLOAD_MAX) { tbToast('檔案大小不對（要大於 0、小於 4 GB）：' + f.name, { kind: 'warn' }); return; }
+    if (S.loading || S.uploading || S.exporting) { tbToast('目前正在處理其他工作，請稍候', { kind: 'warn' }); return; }
+    S.uploading = true; drop.setBusy(true);
+    var t = tbToast('正在讀入 ' + f.name + '（0 / ' + size(f.size) + '）', { kind: 'load', ttl: 0, closable: false });
     var xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/upload');
     xhr.setRequestHeader('X-Toolbox-Request', '1');
     xhr.setRequestHeader('X-Filename', encodeURIComponent(f.name));
     xhr.upload.onprogress = function (ev) {
-      if (!ev.lengthComputable) return;
-      $('drop-bar').style.width = Math.round(100 * ev.loaded / ev.total) + '%';
-      $('drop-note').textContent = humanSize(ev.loaded) + ' / ' + humanSize(ev.total);
+      if (ev.lengthComputable) t.update('正在讀入 ' + f.name + '（' + size(ev.loaded) + ' / ' + size(ev.total) + '）');
     };
+    function done() { S.uploading = false; drop.setBusy(S.loading); t.close(); }
     xhr.onload = function () {
-      state.uploading = false;
-      var res = {};
-      try { res = JSON.parse(xhr.responseText); } catch (err) {}
-      $('drop-mask').classList.add('hidden');
-      if (xhr.status === 200 && res.ok && res.result) {
-        $('path-input').value = res.result.path;
-        notice('上傳完成，開始分析…', f.name + '（' + humanSize(f.size) + '）', 'ok', 2000);
-        openPkg();
-      } else {
-        var emsg = (res.error && (res.error.message || res.error.code)) || ('HTTP ' + xhr.status);
-        notice('上傳失敗', emsg, 'err', 12000);
-        toast('上傳失敗：' + emsg);
-      }
+      done();
+      var res = {}; try { res = JSON.parse(xhr.responseText); } catch (e) { /* 非 JSON */ }
+      if (xhr.status === 200 && res.ok && res.result) openPath(res.result.path);
+      else tbToast('讀入失敗：' + errMsg(res, 'HTTP ' + xhr.status), { kind: 'danger' });
     };
-    xhr.onerror = function () {
-      state.uploading = false;
-      $('drop-mask').classList.add('hidden');
-      notice('上傳失敗', '連線中斷', 'err', 12000);
-      toast('上傳失敗：連線中斷');
-    };
+    xhr.onerror = function () { done(); tbToast('讀入失敗：連線中斷', { kind: 'danger' }); };
     xhr.send(f);
   }
 
-  // ---------------------------------------------------------------- misc
-  function esc(s) {
-    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
-      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+  /* 最近開過 */
+  var recent = [];
+  function loadRecent() {
+    return getJson('/api/recent').then(function (res) {
+      recent = (res.result && res.result.items) || [];
+      renderRecent();
+    }, function () { /* 服務斷線時保留舊清單 */ });
+  }
+  function kindBadge(ext) { return '<span class="tb-badge tb-badge--accent hv-kindbadge">' + esc(ext || '?') + '</span>'; }
+  function renderRecent() {
+    $('#recentCard').hidden = !recent.length;
+    $('#recentList').innerHTML = recent.map(function (r, k) {
+      var sub = [r.dir, r.exists ? size(r.size) : '', dateOf(r.opened)].filter(Boolean).join(' · ');
+      return '<div class="tb-list__item' + (r.exists ? '' : ' is-missing') + '" data-k="' + k + '"' + (r.exists ? ' tabindex="0" role="button"' : '') + ' title="' + esc(r.path) + '">' + kindBadge(r.ext) +
+        '<div class="tb-list__main"><div class="tb-list__title tb-mono">' + esc(r.name) + '</div><div class="tb-list__sub">' + esc(sub) + '</div></div>' +
+        '<div class="tb-list__actions"><button type="button" class="tb-btn tb-btn--ghost tb-btn--icon tb-btn--sm" data-rm="' + k + '" title="從清單移除" aria-label="從清單移除">' + ic('x', 14) + '</button></div></div>';
+    }).join('');
+    menu.setItems(menuItems());
+  }
+  function removeRecent(path) { post('/api/recent', { action: 'remove', path: path }).then(function (res) { if (res.ok) { recent = res.result.items; renderRecent(); } }); }
+
+  /* 頁首選單 */
+  function menuItems() {
+    var items = [];
+    var others = recent.filter(function (r) { return r.exists && !(S.pkg && S.pkg.path === r.path); }).slice(0, 5);
+    if (others.length) {
+      items.push({ group: '最近開過' });
+      others.forEach(function (r) { items.push({ label: r.name, icon: r.ext === '.hlkp' ? 'package' : (r.ext === '.wtl' ? 'file-code' : 'file-text'), onClick: function () { openPath(r.path); } }); });
+      items.push('-');
+    }
+    items.push({ label: '開啟其他檔案…', icon: 'folder-open', onClick: pickFile });
+    items.push({ label: '重新讀取目前檔案', icon: 'refresh-cw', disabled: !S.pkg || S.pkg.upload, onClick: function () { if (S.pkg) openPath(S.pkg.path); } });
+    items.push({ label: '關閉檔案', icon: 'x', disabled: !S.pkg, onClick: closeFile });
+    items.push('-');
+    items.push({ label: '清除暫存（解壓縮快取、拖進來的副本）', icon: 'trash-2', onClick: clearCache });
+    return items;
+  }
+  function clearCache() {
+    post('/api/cache/clear', {}).then(function (res) {
+      if (!res.ok) { tbToast(errMsg(res, '清除失敗'), { kind: 'danger' }); return; }
+      var r = res.result || {};
+      tbToast(r.freed ? '已清除暫存，釋放 ' + size(r.freed) + (S.pkg ? '（目前開著的檔案保留）' : '') : '沒有可以清除的暫存' + (S.pkg ? '（目前開著的檔案保留）' : ''), { kind: 'ok' });
     });
   }
+  var menu = tbMenu('#fileMenu', [], { align: 'end' });
 
-  // ---------------------------------------------------------------- 事件綁定
-  $('btn-open').addEventListener('click', openPkg);
-  $('path-input').addEventListener('keydown', function (e) { if (e.key === 'Enter') openPkg(); });
-  $('btn-browse').addEventListener('click', bdOpen);
-  $('wtl-preview').addEventListener('click', openWtlPc);
-  $('btn-close').addEventListener('click', closePkg);
-  ['f-status', 'f-search', 'f-run'].forEach(function (id) {
-    $(id).addEventListener('input', render);
+  /* ================================================================ .hlkx 結果檔 */
+  $('#stChips').innerHTML = [['*', '全部'], ['fail', 'FAIL'], ['pass', 'PASS'], ['notrun', '未執行']].map(function (c) {
+    return '<button type="button" class="tb-chip" data-value="' + c[0] + '" aria-pressed="' + (c[0] === '*') + '">' + c[1] + '<span class="tb-chip__n">0</span></button>';
+  }).join('');
+  var stChips = tbChips('#stChips', { mode: 'single', onChange: function (v) { S.f = v[0] || '*'; syncMetric(); renderRes(); } });
+  function tests() { return (S.pkg && S.pkg.tests) || []; }
+  function renderResultsShell() {
+    var p = S.pkg, s = p.summary || {}, ts = tests();
+    $('#rTitle').textContent = p.project || p.name;
+    var starts = ts.map(function (t) { return t.start; }).filter(Boolean).sort();
+    $('#rSub').textContent = [p.upload ? p.name + '（拖進來的副本）' : p.path, p.size ? size(p.size) : '', starts.length ? '執行於 ' + starts[0].slice(0, 10) : ''].filter(Boolean).join(' · ');
+    $('#rSub').title = p.path;
+    var nTe = ts.filter(function (t) { return t.te != null; }).length;
+    var rate = s.run ? Math.round(100 * s.pass / s.run) + '%' : '—';
+    $('#metrics').innerHTML =
+      '<button type="button" class="tb-metric" data-f="*"><span class="tb-metric__label">測試項</span><span class="tb-metric__value">' + s.total + '</span><span class="tb-metric__sub">已執行 ' + s.run + '</span></button>' +
+      '<button type="button" class="tb-metric tb-metric--ok" data-f="pass"><span class="tb-metric__label">PASS</span><span class="tb-metric__value">' + s.pass + '</span><span class="tb-metric__sub">通過率 ' + rate + '</span></button>' +
+      '<button type="button" class="tb-metric' + (s.fail ? ' tb-metric--danger' : '') + '" data-f="fail"><span class="tb-metric__label">FAIL</span><span class="tb-metric__value">' + s.fail + '</span><span class="tb-metric__sub">' + (s.fail ? '點一下只看 FAIL' : '沒有失敗') + '</span></button>' +
+      '<button type="button" class="tb-metric" data-f="notrun"><span class="tb-metric__label">未執行</span><span class="tb-metric__value">' + s.notrun + '</span><span class="tb-metric__sub">沒有 Log</span></button>' +
+      '<div class="tb-metric"><span class="tb-metric__label">Log</span><span class="tb-metric__value">' + s.nlogs + '</span><span class="tb-metric__sub">Te.wtl ' + nTe + ' 份</span></div>';
+    var cn = { '*': s.total, fail: s.fail, pass: s.pass, notrun: s.notrun };
+    $$('#stChips .tb-chip').forEach(function (c) { c.querySelector('.tb-chip__n').textContent = cn[c.dataset.value]; });
+    stChips.set(S.f === '*' ? [] : [S.f]);
+    var ms = {};
+    ts.forEach(function (t) { if (t.machine) ms[t.machine] = 1; });
+    $('#machSel').innerHTML = '<option value="">所有機器</option>' + Object.keys(ms).sort().map(function (m) { return '<option>' + esc(m) + '</option>'; }).join('');
+    $('#machSel').value = S.mach; $('#machSel').hidden = Object.keys(ms).length < 2;
+    $('#exportBtn').disabled = !s.nlogs;
+    if (S.cur == null || !ts[S.cur]) {
+      var firstFail = ts.filter(function (t) { return stOf(t) === 2; })[0];
+      S.cur = firstFail ? firstFail.i : (ts.length ? ts[0].i : null);
+    }
+    syncMetric(); renderRes(); renderDetail();
+  }
+  function syncMetric() { $$('#metrics button.tb-metric').forEach(function (b) { b.classList.toggle('is-on', S.f !== '*' && b.dataset.f === S.f); }); }
+  $('#metrics').addEventListener('click', function (e) {
+    var b = e.target.closest('button.tb-metric'); if (!b) return;
+    S.f = (S.f === b.dataset.f) ? '*' : b.dataset.f;
+    stChips.set(S.f === '*' ? [] : [S.f]);
+    syncMetric(); renderRes();
   });
-  $('sel-all').addEventListener('click', function () { selectVisible(null, true); });
-  $('sel-fail').addEventListener('click', function () { selectVisible(function (t) { return t.run && t.status === 2; }, true); });
-  $('sel-pass').addEventListener('click', function () { selectVisible(function (t) { return t.run && t.status === 1; }, true); });
-  $('sel-none').addEventListener('click', function () { state.sel = {}; render(); });
-  $('ck-head').addEventListener('change', function () {
+  $('#q').addEventListener('input', function () { S.q = this.value.trim().toLowerCase(); renderRes(); });
+  $('#machSel').addEventListener('change', function () { S.mach = this.value; renderRes(); });
+  function rows() {
+    var out = tests().filter(function (t) {
+      var st = stOf(t);
+      if (S.f === 'fail' && st !== 2) return false;
+      if (S.f === 'pass' && st !== 1) return false;
+      if (S.f === 'notrun' && st !== 0) return false;
+      if (S.mach && t.machine !== S.mach) return false;
+      if (S.q && (t.name + ' ' + (t.features || []).join(' ') + ' ' + t.machine).toLowerCase().indexOf(S.q) < 0) return false;
+      return true;
+    });
+    var k = S.sort.key, d = S.sort.dir, ORDER = { 2: 0, 1: 1, 0: 2 };
+    out.sort(function (a, b) {
+      var x, y;
+      if (k === 'st') { x = ORDER[stOf(a)]; y = ORDER[stOf(b)]; }
+      else if (k === 'm') { x = (a.machine || '\uffff').toLowerCase(); y = (b.machine || '\uffff').toLowerCase(); }
+      else if (k === 'd') { x = testDur(a); y = testDur(b); x = isNaN(x) ? -1 : x; y = isNaN(y) ? -1 : y; }
+      else { x = (a.name || '').toLowerCase(); y = (b.name || '').toLowerCase(); }
+      if (x < y) return -d; if (x > y) return d;
+      return (a.name || '').toLowerCase() < (b.name || '').toLowerCase() ? -1 : 1;
+    });
+    return out;
+  }
+  function syncSortHead(table, sort) {
+    $$(table + ' th[data-sort]').forEach(function (th) {
+      var on = th.dataset.sort === sort.key;
+      th.classList.toggle('is-sorted', on);
+      th.setAttribute('aria-sort', on ? (sort.dir > 0 ? 'ascending' : 'descending') : 'none');
+      var old = th.querySelector('.hv-sorti'); if (old) old.remove();
+      if (on) th.insertAdjacentHTML('beforeend', '<span class="hv-sorti"> ' + ic(sort.dir > 0 ? 'arrow-up' : 'arrow-down', 12) + '</span>');
+    });
+  }
+  function renderRes() {
+    var rs = rows(), all = tests();
+    $('#resBody').innerHTML = rs.map(function (t) {
+      var st = stOf(t), d = testDur(t);
+      return '<tr data-i="' + t.i + '" class="' + (t.i === S.cur ? 'is-cur' : '') + (st ? '' : ' is-notrun') + '">' +
+        '<td class="hv-ck">' + (t.run && t.logs.length ? '<input type="checkbox" data-ck="' + t.i + '"' + (S.sel[t.i] ? ' checked' : '') + ' aria-label="選取 ' + esc(t.name) + '">' : '') + '</td>' +
+        '<td>' + badge(st) + '</td>' +
+        '<td class="hv-name" title="' + esc(t.name) + '">' + esc(t.name) + '</td><td class="hv-feat" title="' + esc((t.features || []).join('\n')) + '">' + esc((t.features || []).join(', ') || '—') + '</td>' +
+        '<td class="tb-mono tb-small">' + esc(t.machine || '—') + '</td><td class="hv-num tb-small">' + durSec(d) + '</td><td class="hv-num">' + (t.logs.length || '—') + '</td></tr>';
+    }).join('') || '<tr class="is-static"><td colspan="7" class="hv-empty-cell"><div class="tb-empty">' + emptyReason() + '</div></td></tr>';
+    $('#cnt').textContent = rs.length + ' 項' + (rs.length !== all.length ? '（共 ' + all.length + '）' : '');
+    syncSortHead('#resTable', S.sort);
+    syncSel(rs);
+  }
+  function emptyReason() {
+    if (!tests().length) return '這個檔案裡沒有測試項';
+    var parts = [];
+    if (S.f !== '*') parts.push({ fail: 'FAIL', pass: 'PASS', notrun: '未執行' }[S.f]);
+    if (S.mach) parts.push('機器 ' + S.mach);
+    if (S.q) parts.push('「' + S.q + '」');
+    return '沒有符合 ' + parts.join('＋') + ' 的測試項';
+  }
+  function selectable(t) { return t.run && t.logs.length; }
+  function syncSel(rs) {
+    rs = rs || rows();
+    var ok = rs.filter(selectable);
+    var ck = $('#ckAll');
+    ck.disabled = !ok.length;
+    ck.checked = ok.length > 0 && ok.every(function (t) { return S.sel[t.i]; });
+    ck.indeterminate = !ck.checked && ok.some(function (t) { return S.sel[t.i]; });
+    var n = Object.keys(S.sel).length;
+    $('#selN').textContent = n; $('#selBar').hidden = !n;
+  }
+  $('#resBody').addEventListener('click', function (e) {
+    var ck = e.target.closest('[data-ck]');
+    if (ck) { if (ck.checked) S.sel[ck.dataset.ck] = 1; else delete S.sel[ck.dataset.ck]; syncSel(); return; }
+    var tr = e.target.closest('tr[data-i]'); if (!tr) return;
+    S.cur = +tr.dataset.i;
+    $$('#resBody tr.is-cur').forEach(function (x) { x.classList.remove('is-cur'); });
+    tr.classList.add('is-cur');
+    renderDetail();
+  });
+  $('#resBody').addEventListener('dblclick', function (e) {
+    var tr = e.target.closest('tr[data-i]'); if (!tr || e.target.closest('[data-ck]')) return;
+    var t = tests()[+tr.dataset.i]; if (t) previewTest(t, t.te);
+  });
+  $('#ckAll').addEventListener('change', function () {
     var on = this.checked;
-    filtered().forEach(function (t) {
-      if (t.run && t.te) { if (on) state.sel[t.i] = true; else delete state.sel[t.i]; }
-    });
-    render();
+    rows().forEach(function (t) { if (!selectable(t)) return; if (on) S.sel[t.i] = 1; else delete S.sel[t.i]; });
+    renderRes();
   });
-  $('btn-export').addEventListener('click', function () {
-    var items = Object.keys(state.sel).map(function (i) {
-      return { i: +i, l: state.pkg.tests[i].te };
-    });
-    if (items.length) startExport('te', items);
+  $('#selFail').addEventListener('click', function () { S.sel = {}; tests().forEach(function (t) { if (stOf(t) === 2 && selectable(t)) S.sel[t.i] = 1; }); renderRes(); });
+  $('#selNone').addEventListener('click', function () { S.sel = {}; renderRes(); });
+  $('#resTable thead').addEventListener('click', function (e) {
+    var th = e.target.closest('th[data-sort]'); if (!th) return;
+    var k = th.dataset.sort;
+    S.sort = { key: k, dir: S.sort.key === k ? -S.sort.dir : (k === 'd' ? -1 : 1) };
+    renderRes();
   });
-  // 所有類型 Log 匯出彈窗
-  $('btn-adv').addEventListener('click', openAd);
-  $('ad-close').addEventListener('click', closeAd);
-  $('ad-cancel').addEventListener('click', closeAd);
-  $('ad-mask').addEventListener('click', function (e) { if (e.target === this) closeAd(); });
-  $('ad-search').addEventListener('input', buildAdList);
-  $('ad-all').addEventListener('click', function () { adSetChecks(null); });
-  $('ad-wtl').addEventListener('click', function () {
-    adSetChecks(function (e) { return /\.(wtl|html?)$/i.test(e.name || ''); });
-  });
-  $('ad-none').addEventListener('click', function () {   // 清空＝全清（含被過濾掉的勾選）
-    state.adSel = {};
-    $('ad-list').querySelectorAll('.ad-ck').forEach(function (c) { c.checked = false; });
-    updateAdCount();
-  });
-  $('ad-list').addEventListener('change', function (e) {
-    var c = e.target.closest ? e.target.closest('.ad-ck') : null;
-    if (!c) return;
-    if (c.checked) state.adSel[c.dataset.k] = true; else delete state.adSel[c.dataset.k];
-    updateAdCount();
-  });
-  $('ad-export').addEventListener('click', adSubmit);
-  // Excel 側項結果報表（對照 GUI「匯出側項結果 Excel」, 範圍＝目前篩選/排序）
-  $('btn-xlsx').addEventListener('click', function () {
-    if (!state.pkg || state.pkg.kind !== 'results') return;
-    var rows = filtered();
-    if (!rows.length) { toast('目前篩選條件下沒有側項'); return; }
-    var btn = $('btn-xlsx');
-    btn.disabled = true;
-    postJson('/api/export-xlsx', { tests: rows.map(function (t) { return t.i; }) })
-      .then(function (res) {
-        btn.disabled = false;
-        if (!res.ok) return fail(res);
-        var a = document.createElement('a');
-        a.href = res.result.url;
-        a.download = res.result.file;
-        document.body.appendChild(a); a.click(); a.remove();
-        notice('Excel 已產生', res.result.count + ' 列：' + res.result.path, 'ok', 9000);
-      }, function () {
-        btn.disabled = false;
-        toast('連不上伺服器（Excel 匯出失敗）');
-      });
-  });
-  $('tbody').addEventListener('click', function (e) {
-    if (state.pkg && state.pkg.kind === 'project') {
-      if (state.ptab === 'chunks') {
-        if (e.target.closest('.btn-chunk-retry')) { loadChunks(); render(); return; }
-        var cr = e.target.closest('tr[data-c]');
-        if (cr) openPc(+cr.dataset.c);
-        return;
-      }
-      var er = e.target.closest('tr.hlk-errrow');
-      if (er && state.projRows) {
-        var r = state.projRows[+er.dataset.k];
-        if (r) showError(r);
-      }
-      return;
-    }
-    var tr = e.target.closest('tr[data-i]');
-    if (!tr) return;
-    var i = +tr.dataset.i;
-    if (e.target.classList.contains('ck-row')) {
-      if (e.target.checked) state.sel[i] = true; else delete state.sel[i];
-      render();
-      return;
-    }
-    openRow(i);
-  });
-  document.querySelectorAll('th.sortable').forEach(function (th) {
-    th.addEventListener('click', function () {
-      var k = th.dataset.sort;
-      if (state.sort.key === k) state.sort.dir = -state.sort.dir;
-      else { state.sort.key = k; state.sort.dir = 1; }
-      render();
-    });
-  });
-  $('rm-close').addEventListener('click', closeRow);
-  $('rm-back').addEventListener('click', showRowList);
-  $('row-mask').addEventListener('click', function (e) { if (e.target === this) closeRow(); });
-  $('rm-tbody').addEventListener('click', function (e) {
-    var b = e.target.closest('.btn-preview') || e.target.closest('.btn-dl');
-    if (b) previewLog(b.dataset.l);
-  });
-  $('rm-export').addEventListener('click', function () {
-    var t = state.rowTest;
-    if (!t || !t.logs.length) return;
-    var items = t.logs.map(function (l) { return { i: t.i, l: l.l }; });
-    closeRow();
-    startExport('all', items);
-  });
-  $('ex-close').addEventListener('click', function () { $('ex-mask').classList.add('hidden'); });
-  // project 分頁
-  $('ptab-runs').addEventListener('click', function () { setPTab('runs'); });
-  $('ptab-errors').addEventListener('click', function () { setPTab('errors'); });
-  $('ptab-chunks').addEventListener('click', function () { setPTab('chunks'); });
-  // Log 串流 chunk 預覽彈窗
-  $('pc-close').addEventListener('click', closePc);
-  $('pc-mask').addEventListener('click', function (e) { if (e.target === this) closePc(); });
-  $('nt-x').addEventListener('click', hideNotice);
-  // 錯誤訊息彈窗
-  $('ms-close').addEventListener('click', function () { $('ms-mask').classList.add('hidden'); });
-  $('ms-ok').addEventListener('click', function () { $('ms-mask').classList.add('hidden'); });
-  $('ms-mask').addEventListener('click', function (e) { if (e.target === this) $('ms-mask').classList.add('hidden'); });
-  // 拖曳檔案上傳（瀏覽器拿不到完整路徑, 改為上傳內容）
-  var dragDepth = 0;
-  document.addEventListener('dragenter', function (e) {
-    if (!hasFiles(e) || state.uploading) return;
-    e.preventDefault();
-    dragDepth++;
-    $('drop-text').textContent = '放開以上傳並分析 .hlk／.hlkx／.hlkp／.wtl';
-    $('drop-prog-wrap').classList.add('hidden');
-    $('drop-note').textContent = '';
-    $('drop-mask').classList.remove('hidden');
-  });
-  document.addEventListener('dragover', function (e) {
-    if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; }
-  });
-  document.addEventListener('dragleave', function (e) {
-    if (!hasFiles(e)) return;
-    dragDepth = Math.max(0, dragDepth - 1);
-    if (!dragDepth && !state.uploading) $('drop-mask').classList.add('hidden');
-  });
-  document.addEventListener('dragcancel', function () {   // 拖曳被取消時的保險（部分瀏覽器不補 dragleave）
-    dragDepth = 0;
-    if (!state.uploading) $('drop-mask').classList.add('hidden');
-  });
-  document.addEventListener('drop', function (e) {
-    if (!hasFiles(e)) return;
-    e.preventDefault();
-    dragDepth = 0;
-    if (state.uploading) return;
-    var f = e.dataTransfer.files && e.dataTransfer.files[0];
-    if (!f) { $('drop-mask').classList.add('hidden'); return; }
-    uploadFile(f);
-  });
-  document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape') {
-      if (!$('row-mask').classList.contains('hidden')) closeRow();
-      else if (!$('pc-mask').classList.contains('hidden')) closePc();
-      else if (!$('ad-mask').classList.contains('hidden')) closeAd();
-      else if (!$('ex-mask').classList.contains('hidden')) $('ex-mask').classList.add('hidden');
-      else if (!$('ms-mask').classList.contains('hidden')) $('ms-mask').classList.add('hidden');
-    }
-  });
-  // 主題鈕：依目前模式重繪圖示與提示（對齊 Build Runner／Git Ref Manager）
-  var THEME_LABELS = { light: '淺色', dark: '深色', system: '跟隨系統' };
-  var THEME_ICONS = { light: 'sun', dark: 'moon', system: 'monitor' };
-  function renderThemeButton() {
-    var mode = TbTheme.get().mode;
-    var btn = $('theme-toggle');
-    btn.innerHTML = TbIcons.svg(THEME_ICONS[mode], { anim: 'wiggle' });
-    var label = '主題：' + THEME_LABELS[mode] + '（點一下切換）';
-    btn.title = label;
-    btn.setAttribute('aria-label', label);
-  }
-  document.addEventListener('tb-theme-change', renderThemeButton);
-  $('theme-toggle').addEventListener('click', function () {
-    var modes = TbTheme.modes;
-    var m = TbTheme.get().mode;
-    TbTheme.set(modes[(modes.indexOf(m) + 1) % modes.length]);
-  });
-  renderThemeButton();
 
-  // ---------------------------------------------------------------- 啟動
-  // 伺服器連線狀態徽章＋port（與 Build Runner／Git Ref Manager 一致的頂部列行為）；
-  // 檔案載入狀態另行顯示在開檔卡列頭的 #state-badge。
+  /* 細節 */
+  function logIcon(g, te) { return g.l === te ? 'file-code' : (g.pv ? 'file-text' : 'file'); }
+  function renderDetail() {
+    var t = tests()[S.cur];
+    $('#detail').hidden = !t;
+    if (!t) return;
+    var st = stOf(t), l = LBL[st];
+    $('#dSt').className = 'tb-badge' + (l[1] ? ' tb-badge--' + l[1] : ''); $('#dSt').textContent = l[0];
+    $('#dName').textContent = t.name;
+    $('#dKv').innerHTML = '<dt>機器</dt><dd class="tb-mono">' + esc(t.machine || '—') + '</dd><dt>開始</dt><dd class="tb-mono">' + esc(t.start || '—') + '</dd>' +
+      '<dt>耗時</dt><dd>' + durSec(testDur(t)) + '</dd><dt>功能</dt><dd>' + (esc((t.features || []).join('、')) || '—') + '</dd>';
+    $('#dFail').hidden = st !== 2;
+    $('#dNotRun').hidden = t.run;
+    $('#dPreview').hidden = t.te == null;
+    $('#dLogN').textContent = t.logs.length;
+    $('#dLogs').innerHTML = t.logs.map(function (g, k) {
+      return '<li class="tb-file' + (g.l === t.te ? ' is-te' : '') + '" data-k="' + k + '"' + (g.pv ? ' title="點一下預覽"' : '') + '><span class="tb-file__icon">' + ic(logIcon(g, t.te), 15) + '</span>' +
+        '<span class="tb-file__path" title="' + esc(g.name) + '">' + esc(g.name) + (g.task ? ' <span class="tb-file__src">' + esc(g.task) + '</span>' : '') + '</span>' +
+        '<span class="tb-file__size">' + size(g.size) + '</span><span class="hv-file__acts">' +
+        (g.pv ? '<button type="button" class="tb-btn tb-btn--ghost tb-btn--icon tb-btn--sm" data-pv="' + k + '" title="預覽" aria-label="預覽 ' + esc(g.name) + '">' + ic('eye', 14) + '</button>' +
+                '<button type="button" class="tb-btn tb-btn--ghost tb-btn--icon tb-btn--sm" data-dl="' + k + '" title="下載轉換後的 .htm" aria-label="下載 ' + esc(g.name) + '">' + ic('download', 14) + '</button>'
+              : '<button type="button" class="tb-btn tb-btn--ghost tb-btn--icon tb-btn--sm" data-raw="' + k + '" title="無法預覽，下載原始檔" aria-label="下載 ' + esc(g.name) + '">' + ic('download', 14) + '</button>') +
+        '</span></li>';
+    }).join('') || '<li class="tb-empty">沒有 Log</li>';
+  }
+  function logUrl(t, g, dl) { return '/api/log?i=' + t.i + '&l=' + g.l + (dl ? '&dl=' + dl : ''); }
+  $('#dLogs').addEventListener('click', function (e) {
+    var t = tests()[S.cur]; if (!t) return;
+    var b = e.target.closest('button');
+    if (b && b.dataset.dl != null) { download(logUrl(t, t.logs[+b.dataset.dl], '1')); return; }
+    if (b && b.dataset.raw != null) { download(logUrl(t, t.logs[+b.dataset.raw], 'raw')); return; }
+    var it = (b && b.dataset.pv != null) ? b : e.target.closest('.tb-file');
+    if (!it) return;
+    var g = t.logs[+(it.dataset.pv != null ? it.dataset.pv : it.dataset.k)];
+    if (g && g.pv) previewTest(t, g.l);
+  });
+  $('#dPreview').addEventListener('click', function () { var t = tests()[S.cur]; if (t) previewTest(t, t.te); });
+  tbSplit('#resSplit', { key: 'hlk.res', min: 280 });
+
+  /* ---------------------------------------------------------------- 預覽 */
+  var pv = tbDialog('#pvDlg'), PV = null;   // {title, badge, list:[{sub, src, dl, raw}], k}
+  function previewTest(t, lid) {
+    var list = t.logs.filter(function (g) { return g.pv; });
+    if (!list.length) { tbToast('這個測試項沒有可以預覽的 Log', { kind: 'info' }); return; }
+    var k = Math.max(0, list.map(function (g) { return g.l; }).indexOf(lid));
+    var st = stOf(t), l = LBL[st];
+    openPreview({
+      title: t.name, badge: l[0], badgeKind: l[1], k: k,
+      list: list.map(function (g) {
+        return { sub: g.name + (g.task ? ' · ' + g.task : '') + ' · ' + size(g.size), src: logUrl(t, g), dl: logUrl(t, g, '1'), raw: null };
+      })
+    });
+  }
+  function openPreview(ctx) { PV = ctx; renderPreview(); if (!pv.isOpen()) pv.open(); }
+  function renderPreview() {
+    var it = PV.list[PV.k];
+    $('#pvBadge').className = 'tb-badge' + (PV.badgeKind ? ' tb-badge--' + PV.badgeKind : ''); $('#pvBadge').textContent = PV.badge || '';
+    $('#pvTitle').textContent = PV.title; $('#pvSub').textContent = it.sub;
+    $('#pvFrame').src = it.src;
+    var n = PV.list.length;
+    $('#pvPos').textContent = n > 1 ? n + ' 份中的第 ' + (PV.k + 1) + ' 份' : '';
+    $('#pvPrev').hidden = $('#pvNext').hidden = n < 2;
+    $('#pvPrev').disabled = PV.k === 0; $('#pvNext').disabled = PV.k >= n - 1;
+    $('#pvRaw').hidden = !it.raw;
+  }
+  $('#pvPrev').addEventListener('click', function () { if (PV && PV.k > 0) { PV.k--; renderPreview(); } });
+  $('#pvNext').addEventListener('click', function () { if (PV && PV.k < PV.list.length - 1) { PV.k++; renderPreview(); } });
+  $('#pvTab').addEventListener('click', function () { if (PV) openTab(PV.list[PV.k].src); });
+  $('#pvDl').addEventListener('click', function () { if (PV) download(PV.list[PV.k].dl); });
+  $('#pvRaw').addEventListener('click', function () { if (PV && PV.list[PV.k].raw) download(PV.list[PV.k].raw); });
+  $('#pvDlg').addEventListener('keydown', function (e) {
+    if (e.target.closest('input,select,textarea')) return;
+    if (e.key === 'ArrowLeft') $('#pvPrev').click();
+    if (e.key === 'ArrowRight') $('#pvNext').click();
+  });
+  $('#pvDlg').addEventListener('close', function () { $('#pvFrame').src = 'about:blank'; });
+
+  /* ---------------------------------------------------------------- 匯出 Log */
+  var ex = tbDialog('#exDlg'), EX = { scope: 'list', what: 'te' };
+  $('#exTypes').innerHTML = [['wtl', '.wtl', 1], ['text', '文字（.log／.txt…）', 1], ['xml', '.xml／.html', 1], ['bin', '其他（原樣複製）', 0]].map(function (d) {
+    return '<button type="button" class="tb-chip" data-value="' + d[0] + '" aria-pressed="' + (d[2] ? 'true' : 'false') + '">' + d[1] + '<span class="tb-chip__n">0</span></button>';
+  }).join('');
+  var exTypes = tbChips('#exTypes', { mode: 'multi', onChange: function () { upSum(); } });
+  function typeOf(g) {
+    if (/\.wtl$/i.test(g.name)) return 'wtl';
+    if (/\.(xml|html?)$/i.test(g.name)) return 'xml';
+    return g.pv ? 'text' : 'bin';
+  }
+  function scopeTests(sc) {
+    var src = sc === 'sel' ? tests().filter(function (t) { return S.sel[t.i]; })
+      : sc === 'fail' ? tests().filter(function (t) { return stOf(t) === 2; }) : rows();
+    return src.filter(selectable);
+  }
+  function exItems() {
+    var ts = scopeTests(EX.scope), out = [], bytes = 0;
+    var types = exTypes.values().filter(function (v) { var c = $('#exTypes [data-value="' + v + '"]'); return c && !c.hidden; });
+    ts.forEach(function (t) {
+      if (EX.what === 'te') {
+        if (t.te == null) return;
+        var g = t.logs.filter(function (x) { return x.l === t.te; })[0];
+        out.push({ i: t.i, l: t.te }); bytes += g ? g.size : 0;
+      } else {
+        t.logs.forEach(function (g) { if (types.indexOf(typeOf(g)) >= 0) { out.push({ i: t.i, l: g.l }); bytes += g.size; } });
+      }
+    });
+    return { items: out, bytes: bytes, tests: ts.length };
+  }
+  function openExport(scope) {
+    if (S.exporting) { tbToast('匯出進行中', { kind: 'info' }); return; }
+    var nSel = scopeTests('sel').length, nList = scopeTests('list').length, nFail = scopeTests('fail').length;
+    $('#exNSel').textContent = nSel; $('#exNList').textContent = nList; $('#exNFail').textContent = nFail;
+    $('#exScope [data-v=sel]').disabled = !nSel; $('#exScope [data-v=fail]').disabled = !nFail;
+    EX.scope = scope === 'sel' && nSel ? 'sel' : 'list';
+    var counts = { wtl: 0, text: 0, xml: 0, bin: 0 };
+    tests().forEach(function (t) { if (t.run) t.logs.forEach(function (g) { counts[typeOf(g)]++; }); });
+    $$('#exTypes .tb-chip').forEach(function (c) { var n = counts[c.dataset.value]; c.hidden = !n; c.querySelector('.tb-chip__n').textContent = n; });
+    syncEx();
+    getJson('/api/export').then(function (res) {
+      var r = res.result || {};
+      var saved = ''; try { saved = localStorage.getItem('hlk.exportDir') || ''; } catch (e) { /* 無痕 */ }
+      if (!$('#exDir').value) $('#exDir').value = saved || r.defaultOutdir || '';
+      $('#exFolder').textContent = r.folderHint || '';
+    });
+    ex.open();
+  }
+  function syncEx() {
+    $$('#exScope .tb-seg__btn').forEach(function (b) { b.setAttribute('aria-pressed', b.dataset.v === EX.scope ? 'true' : 'false'); });
+    $$('input[name=exWhat]').forEach(function (r) { r.checked = r.value === EX.what; });
+    $('#exTypes').hidden = EX.what !== 'all';
+    upSum();
+  }
+  function upSum() {
+    var x = exItems();
+    var box = $('#exSum');
+    box.classList.toggle('is-empty', !x.items.length);
+    box.innerHTML = ic(x.items.length ? 'file-text' : 'triangle-alert', 16) + (x.items.length
+      ? '會匯出 <b>' + x.items.length + '</b> 份（' + x.tests + ' 個測試項），約 <b>' + size(x.bytes) + '</b>（原始大小）'
+      : (EX.what === 'te' ? '這個範圍沒有 Te.wtl 可以匯出' : '這個範圍沒有符合類型的 Log'));
+    $('#exGo').disabled = !x.items.length || x.items.length > 2000;
+    if (x.items.length > 2000) box.innerHTML = ic('triangle-alert', 16) + '一次最多匯出 2000 份（這次 ' + x.items.length + ' 份），請縮小範圍';
+  }
+  $('#exScope').addEventListener('click', function (e) { var b = e.target.closest('.tb-seg__btn'); if (!b || b.disabled) return; EX.scope = b.dataset.v; syncEx(); });
+  $$('input[name=exWhat]').forEach(function (r) { r.addEventListener('change', function () { EX.what = this.value; syncEx(); }); });
+  $('#exPick').addEventListener('click', function () {
+    TbDirPicker.open({ title: '選擇輸出位置', mode: 'dir', start: $('#exDir').value.trim(), fetchDir: fetchDir(true) })
+      .then(function (p) { if (p) $('#exDir').value = p; });
+  });
+  $('#exportBtn').addEventListener('click', function () { openExport(Object.keys(S.sel).length ? 'sel' : 'list'); });
+  $('#selExport').addEventListener('click', function () { openExport('sel'); });
+  $('#exGo').addEventListener('click', function () {
+    var x = exItems(); if (!x.items.length) return;
+    var dir = $('#exDir').value.trim().replace(/^"|"$/g, '');
+    $('#exGo').disabled = true;
+    post('/api/export', { mode: EX.what, items: x.items, outdir: dir || undefined }).then(function (res) {
+      $('#exGo').disabled = false;
+      if (!res.ok) { tbToast('無法匯出：' + errMsg(res), { kind: 'danger' }); return; }
+      try { if (dir) localStorage.setItem('hlk.exportDir', dir); } catch (e) { /* 無痕 */ }
+      ex.close();
+      trackExport(x.items.length);
+    }, function () { $('#exGo').disabled = false; tbToast('連不上本機服務', { kind: 'danger' }); });
+  });
+  function trackExport(n) {
+    S.exporting = true;
+    var cancelled = false;
+    var t = tbToast('匯出中 0 / ' + n + '：準備中…', { kind: 'load', ttl: 0, closable: false,
+      action: { label: '取消', onClick: function () { cancelled = true; post('/api/export/cancel', {}); } } });
+    var seq = S.seq;
+    (function poll() {
+      getJson('/api/export').then(function (res) {
+        var r = res.result || {};
+        if (r.state === 'running') {
+          if (!cancelled) t.update('匯出中 ' + (r.i || 0) + ' / ' + (r.n || n) + '：' + (r.current || '…'));
+          else t.update('正在停止匯出…', { action: null });
+          setTimeout(poll, 400); return;
+        }
+        S.exporting = false; t.close();
+        if (seq !== S.seq) return;
+        var x = r.result || {};
+        var open = { label: '開啟索引', onClick: function () { openTab(x.indexUrl || '/export/index.html'); } };
+        if (r.state === 'error') tbToast('匯出失敗：' + (r.error || '不明原因'), { kind: 'danger', ttl: 12000 });
+        else if (r.state === 'cancelled') tbToast('已取消，完成的 ' + x.count + ' 份留在 ' + x.folder, { kind: 'warn', ttl: 10000, action: x.count ? open : null });
+        else if (x.failed) tbToast('匯出 ' + x.count + ' 份到 ' + x.folder + '，' + x.failed + ' 份失敗（索引頁有列出）', { kind: 'warn', ttl: 12000, action: open });
+        else tbToast('已匯出 ' + x.count + ' 份到 ' + x.folder, { kind: 'ok', ttl: 10000, action: open });
+      }, function () { setTimeout(poll, 1500); });
+    })();
+  }
+
+  /* 匯出 Excel */
+  $('#xlsxBtn').addEventListener('click', function () {
+    var rs = rows();
+    if (!rs.length) { tbToast('目前清單沒有測試項', { kind: 'warn' }); return; }
+    var b = this; b.disabled = true;
+    post('/api/export-xlsx', { tests: rs.map(function (t) { return t.i; }) }).then(function (res) {
+      b.disabled = false;
+      if (!res.ok) { tbToast('無法匯出 Excel：' + errMsg(res), { kind: 'danger' }); return; }
+      var r = res.result;
+      tbToast('已產生 ' + r.file + '（' + r.count + ' 列，依目前清單）', { kind: 'ok', ttl: 10000, action: { label: '下載', onClick: function () { download(r.url); } } });
+    }, function () { b.disabled = false; tbToast('連不上本機服務', { kind: 'danger' }); });
+  });
+
+  /* ================================================================ .hlkp 專案檔 */
+  var ptabs = tbTabs('#prjTabs', { key: 'hlk.ptab', onChange: function (id) { if (id === 'pv-chunks') loadChunks(); } });
+  var runChips = tbChips('#runChips', { mode: 'single', onChange: function (v) { S.run.f = v[0] || '*'; renderRuns(); } });
+  function isFail(r) { return r.status === 'Failed' || r.status === 'Fail'; }
+  function renderProject() {
+    var p = S.pkg, s = p.summary || {}, info = p.info || {}, pk = info.package || {};
+    $('#pTitle').textContent = p.project || p.name;
+    $('#pSub').textContent = [p.upload ? p.name + '（拖進來的副本）' : p.path, 'HLK Studio 專案檔', pk.kit ? 'Kit ' + pk.kit : ''].filter(Boolean).join(' · ');
+    $('#pSub').title = p.path;
+    $('#pMetrics').innerHTML =
+      '<div class="tb-metric"><span class="tb-metric__label">執行次數</span><span class="tb-metric__value">' + s.total + '</span><span class="tb-metric__sub">' + (s.targets || 0) + ' 台 Target</span></div>' +
+      '<div class="tb-metric tb-metric--ok"><span class="tb-metric__label">Passed</span><span class="tb-metric__value">' + s.pass + '</span>' + (s.other ? '<span class="tb-metric__sub">其他結果 ' + s.other + '</span>' : '') + '</div>' +
+      '<div class="tb-metric' + (s.fail ? ' tb-metric--danger' : '') + '"><span class="tb-metric__label">Failed</span><span class="tb-metric__value">' + s.fail + '</span>' + (s.bugcheck ? '<span class="tb-metric__sub">' + s.bugcheck + ' 次藍屏</span>' : '') + '</div>' +
+      '<div class="tb-metric' + (s.errors ? ' tb-metric--warn' : '') + '"><span class="tb-metric__label">錯誤</span><span class="tb-metric__value">' + s.errors + '</span></div>';
+    $('#pTrunc').hidden = !s.truncated;
+    $('#pTruncText').textContent = s.truncated ? '紀錄太多，清單只列最新的 ' + s.shownRuns + ' 筆執行紀錄和 ' + s.shownErrors + ' 筆錯誤；上面的統計數字是全部。' : '';
+    $('#errTabN').textContent = s.errors; $('#errTabN').hidden = !s.errors;
+    var runs = p.runs || [];
+    $('#rcAll').textContent = runs.length;
+    $('#rcF').textContent = runs.filter(isFail).length;
+    $('#rcP').textContent = runs.filter(function (r) { return r.status === 'Passed'; }).length;
+    runChips.set(S.run.f === '*' ? [] : [S.run.f]);
+    renderRuns(); renderErrors();
+    var cur = ptabs.current ? ptabs.current() : null;
+    if (cur === 'pv-chunks') loadChunks();
+  }
+  function renderRuns() {
+    var q = S.run.q, f = S.run.f, srt = S.run.sort;
+    var rs = ((S.pkg && S.pkg.runs) || []).filter(function (r) {
+      if (f === 'f' && !isFail(r)) return false;
+      if (f === 'p' && r.status !== 'Passed') return false;
+      if (q && (r.job + ' ' + r.target + ' ' + r.bugcheck + ' ' + r.status).toLowerCase().indexOf(q) < 0) return false;
+      return true;
+    });
+    rs.sort(function (a, b) { var x = a[srt.key], y = b[srt.key]; if (x < y) return -srt.dir; if (x > y) return srt.dir; return 0; });
+    var all = ((S.pkg && S.pkg.runs) || []).length;
+    $('#runBody').innerHTML = rs.map(function (r) {
+      var kind = isFail(r) ? 'danger' : (r.status === 'Passed' ? 'ok' : '');
+      return '<tr class="is-static"><td class="tb-mono tb-small">' + esc(r.time || '—') + '</td><td><span class="tb-badge' + (kind ? ' tb-badge--' + kind : '') + '">' + esc(r.status || '—') + '</span></td>' +
+        '<td>' + esc(r.job || '—') + '</td><td class="tb-mono tb-small">' + esc(r.target || '—') + '</td><td class="hv-num tb-small">' + durSec(r.duration) + '</td>' +
+        '<td>' + (r.bugcheck ? '<span class="tb-badge tb-badge--danger tb-mono">' + esc(r.bugcheck) + '</span>' : '<span class="tb-muted">—</span>') + '</td></tr>';
+    }).join('') || '<tr class="is-static"><td colspan="6" class="hv-empty-cell"><div class="tb-empty">' + (all ? '沒有符合條件的執行紀錄' : '這個專案檔沒有執行紀錄') + '</div></td></tr>';
+    $('#runCnt').textContent = rs.length + ' 筆' + (rs.length !== all ? '（共 ' + all + '）' : '');
+    syncSortHead('#pv-runs table', srt);
+  }
+  $('#runQ').addEventListener('input', function () { S.run.q = this.value.trim().toLowerCase(); renderRuns(); });
+  $('#pv-runs thead').addEventListener('click', function (e) {
+    var th = e.target.closest('th[data-sort]'); if (!th) return;
+    var k = th.dataset.sort;
+    S.run.sort = { key: k, dir: S.run.sort.key === k ? -S.run.sort.dir : (k === 'time' || k === 'duration' ? -1 : 1) };
+    renderRuns();
+  });
+  function errRows() {
+    var q = S.err.q;
+    return ((S.pkg && S.pkg.errors) || []).map(function (e, k) { e._k = k; return e; }).filter(function (e) {
+      return !q || (e.message + ' ' + e.machine + ' ' + e.job + ' ' + e.source + ' ' + e.type).toLowerCase().indexOf(q) >= 0;
+    });
+  }
+  function errKind(e) { return /error/i.test(e.type) ? 'danger' : 'warn'; }
+  function renderErrors() {
+    var rs = errRows(), all = ((S.pkg && S.pkg.errors) || []).length;
+    if (rs.length && !rs.some(function (e) { return e._k === S.err.cur; })) S.err.cur = rs[0]._k;
+    $('#errList').innerHTML = rs.map(function (e) {
+      return '<div class="tb-list__item hv-err' + (e._k === S.err.cur ? ' is-cur' : '') + '" data-k="' + e._k + '" tabindex="0" role="button"><div class="tb-list__main"><div class="hv-err__meta"><span class="tb-badge tb-badge--' + errKind(e) + '">' + esc(e.type) + '</span>' +
+        (e.source ? '<span class="tb-badge">' + esc(e.source) + '</span>' : '') + '<span class="tb-mono">' + esc(e.time) + '</span>' + (e.machine ? '<span class="tb-mono">' + esc(e.machine) + '</span>' : '') + '</div>' +
+        '<div class="tb-list__title">' + esc(e.job || '（沒有對應的測試）') + '</div><div class="tb-list__sub">' + esc(String(e.message || '').split(/\r?\n/)[0]) + '</div></div></div>';
+    }).join('') || '<div class="tb-empty">' + (all ? '沒有符合「' + esc(S.err.q) + '」的錯誤' : '這個專案檔沒有錯誤紀錄') + '</div>';
+    $('#errCnt').textContent = rs.length + ' 筆' + (rs.length !== all ? '（共 ' + all + '）' : '');
+    showErr();
+  }
+  function showErr() {
+    var e = ((S.pkg && S.pkg.errors) || [])[S.err.cur];
+    var vis = e && errRows().some(function (x) { return x._k === S.err.cur; });
+    $('#errDetail').hidden = !vis;
+    if (!vis) return;
+    $('#errType').className = 'tb-badge tb-badge--' + errKind(e); $('#errType').textContent = e.type;
+    $('#errTime').textContent = e.time;
+    $('#errKv').innerHTML = '<dt>來源</dt><dd>' + esc(e.source || '—') + '</dd><dt>機器</dt><dd class="tb-mono">' + esc(e.machine || '—') + '</dd><dt>工作</dt><dd>' + esc(e.job || '—') + '</dd>';
+    $('#errMsg').textContent = e.message || '';
+    $$('.hv-err').forEach(function (x) { x.classList.toggle('is-cur', +x.dataset.k === S.err.cur); });
+  }
+  $('#errQ').addEventListener('input', function () { S.err.q = this.value.trim().toLowerCase(); renderErrors(); });
+  $('#errList').addEventListener('click', function (e) { var it = e.target.closest('.hv-err'); if (it) { S.err.cur = +it.dataset.k; showErr(); } });
+  $('#errList').addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { var it = e.target.closest('.hv-err'); if (it) { e.preventDefault(); S.err.cur = +it.dataset.k; showErr(); } } });
+  $('#errCopy').addEventListener('click', function () { TbKit.copy($('#errMsg').textContent, '已複製錯誤訊息'); });
+  tbSplit('#errSplit', { key: 'hlk.err', min: 300 });
+
+  /* Log 串流（lazy）*/
+  var CH_LABEL = { wtl: ['測試 Log', 'accent'], comm: ['通訊訊息', 'warn'], other: ['其他', ''] };
+  $('#chChips').innerHTML = '<button type="button" class="tb-chip" data-value="*" aria-pressed="true">全部<span class="tb-chip__n">0</span></button>' +
+    ['wtl', 'comm', 'other'].map(function (k) { return '<button type="button" class="tb-chip" data-value="' + k + '" hidden>' + CH_LABEL[k][0] + '<span class="tb-chip__n">0</span></button>'; }).join('');
+  var chChips = tbChips('#chChips', { mode: 'single', onChange: function (v) { S.ch.f = v[0] || '*'; renderChunks(); } });
+  function loadChunks() {
+    if (!S.pkg || S.pkg.kind !== 'project' || S.ch.loading || S.ch.data) { renderChunks(); return; }
+    S.ch.loading = true; S.ch.error = ''; renderChunks();
+    var seq = S.seq;
+    getJson('/api/chunks').then(function (res) {
+      if (seq !== S.seq) return;
+      S.ch.loading = false;
+      if (!res.ok) { S.ch.error = errMsg(res, '無法讀取 Log 串流'); renderChunks(); return; }
+      S.ch.data = res.result.chunks || [];
+      var c = { '*': S.ch.data.length, wtl: 0, comm: 0, other: 0 };
+      S.ch.data.forEach(function (x) { c[x.kind in c ? x.kind : 'other']++; });
+      $$('#chChips .tb-chip').forEach(function (b) { b.querySelector('.tb-chip__n').textContent = c[b.dataset.value]; b.hidden = b.dataset.value !== '*' && !c[b.dataset.value]; });
+      S.ch.f = '*'; chChips.set([]);
+      renderChunks();
+    }, function () { if (seq !== S.seq) return; S.ch.loading = false; S.ch.error = '連不上本機服務'; renderChunks(); });
+  }
+  function chRows() { return (S.ch.data || []).filter(function (c) { return S.ch.f === '*' || c.kind === S.ch.f; }); }
+  function renderChunks() {
+    var body = $('#chBody');
+    if (S.ch.loading) { body.innerHTML = '<tr class="is-static"><td colspan="6" class="hv-empty-cell"><div class="tb-empty">正在讀取 Log 串流…（第一次要解壓縮）</div></td></tr>'; $('#chCnt').textContent = ''; return; }
+    if (S.ch.error) { body.innerHTML = '<tr class="is-static"><td colspan="6" class="hv-empty-cell"><div class="tb-empty">' + esc(S.ch.error) + '　<button type="button" class="tb-btn tb-btn--sm" id="chRetry">重試</button></div></td></tr>'; $('#chCnt').textContent = ''; return; }
+    var rs = chRows(), all = (S.ch.data || []).length;
+    body.innerHTML = rs.map(function (c) {
+      var l = CH_LABEL[c.kind] || CH_LABEL.other, src = [c.exe, c.machine].filter(Boolean).join(' @ ');
+      return '<tr class="is-static" data-c="' + c.id + '"><td class="hv-num tb-mono tb-small">' + c.id + '</td><td><span class="tb-badge' + (l[1] ? ' tb-badge--' + l[1] : '') + '">' + l[0] + '</span></td>' +
+        '<td class="tb-mono tb-small">' + esc(src || '—') + '</td><td class="tb-mono tb-small">' + esc(c.time || '—') + '</td><td class="hv-num tb-small">' + size(c.size) + '</td>' +
+        '<td class="hv-acts"><button type="button" class="tb-btn tb-btn--ghost tb-btn--sm" data-pc="' + c.id + '">' + ic('eye', 14) + '預覽</button></td></tr>';
+    }).join('') || '<tr class="is-static"><td colspan="6" class="hv-empty-cell"><div class="tb-empty">' + (all ? '沒有這個類型的 Log' : '這個專案檔沒有 Log 串流') + '</div></td></tr>';
+    $('#chCnt').textContent = rs.length + ' 段' + (rs.length !== all ? '（共 ' + all + '）' : '');
+  }
+  $('#chBody').addEventListener('click', function (e) {
+    if (e.target.closest('#chRetry')) { S.ch.error = ''; loadChunks(); return; }
+    var b = e.target.closest('[data-pc]'); if (!b) return;
+    var rs = chRows(), ids = rs.map(function (c) { return c.id; });
+    openPreview({
+      title: 'Log 串流', badge: '', badgeKind: '', k: Math.max(0, ids.indexOf(+b.dataset.pc)),
+      list: rs.map(function (c) {
+        var l = CH_LABEL[c.kind] || CH_LABEL.other;
+        return { sub: '#' + c.id + ' · ' + l[0] + (c.machine ? ' · ' + c.machine : '') + ' · ' + size(c.size), src: '/api/pchunk?c=' + c.id, dl: '/api/pchunk?c=' + c.id + '&dl=1', raw: '/api/pchunk?c=' + c.id + '&dl=raw' };
+      })
+    });
+  });
+
+  /* ================================================================ 單一 .wtl */
+  function renderWtl() {
+    var p = S.pkg;
+    $('#wTitle').textContent = p.name;
+    $('#wSub').textContent = [p.upload ? '拖進來的副本' : p.path, size(p.size), '單一 Log，沒有測試項資訊'].filter(Boolean).join(' · ');
+    $('#wtlFrame').src = '/api/wtl?v=' + S.seq;
+  }
+  $('#wTab').addEventListener('click', function () { openTab('/api/wtl'); });
+  $('#wDl').addEventListener('click', function () { download('/api/wtl?dl=1'); });
+
+  /* ================================================================ 開檔頁、頁首 */
+  drop = tbDrop('#drop', { accept: [], page: true, pageText: '放開以開啟 HLK 檔案', isBusy: function () { return S.loading || S.uploading; },
+    onFiles: function (f) { uploadFile(f[0]); } });
+  var fileInput = $('#drop input[type=file]'); if (fileInput) fileInput.accept = OPEN_EXTS.join(',');
+  $('#pathOpen').addEventListener('click', function () { openPath($('#pathIn').value); });
+  $('#pathIn').addEventListener('keydown', function (e) { if (e.key === 'Enter') openPath(this.value); });
+  $('#pathPick').addEventListener('click', pickFile);
+  $('#openBtn').addEventListener('click', pickFile);
+  $('#fileBtn').addEventListener('click', pickFile);
+  $('#recentList').addEventListener('click', function (e) {
+    var rm = e.target.closest('[data-rm]');
+    if (rm) { removeRecent(recent[+rm.dataset.rm].path); return; }
+    var it = e.target.closest('.tb-list__item'); if (!it || it.classList.contains('is-missing')) return;
+    openPath(recent[+it.dataset.k].path);
+  });
+  $('#recentList').addEventListener('keydown', function (e) {
+    if ((e.key === 'Enter' || e.key === ' ') && e.target.classList.contains('tb-list__item')) { e.preventDefault(); e.target.click(); }
+  });
+  $('#recentClear').addEventListener('click', function () {
+    post('/api/recent', { action: 'clear' }).then(function (res) { if (res.ok) { recent = []; renderRecent(); tbToast('已清除最近開過的清單', { kind: 'ok' }); } });
+  });
+
+  /* 深淺色 */
+  function syncMode() { var dark = TbTheme.get().resolved === 'dark'; $('#modeBtn').innerHTML = ic(dark ? 'sun' : 'moon'); $('#modeBtn').title = dark ? '切換成淺色' : '切換成深色'; }
+  $('#modeBtn').addEventListener('click', function () { TbTheme.set(TbTheme.get().resolved === 'dark' ? 'light' : 'dark'); syncMode(); });
+  document.addEventListener('tb-theme-change', syncMode);
+  syncMode();
+
+  /* 服務狀態 */
+  var svcOk = null;
   function pollServer() {
     getJson('/api/health').then(function (res) {
-      var b = $('server-state');
-      if (res && res.ok) {
-        if (b.textContent !== '連線正常') b.textContent = '連線正常';
-        b.className = 'tb-badge tb-badge--ok';
-        if (res.port) {
-          var pt = '本機服務 port ' + res.port;
-          if ($('server-port').textContent !== pt) $('server-port').textContent = pt;
-        }
-        var title = res.version ? 'HLK Viewer ' + res.version : 'HLK Viewer';
-        if (document.title !== title) document.title = title;
-      } else {
-        if (b.textContent !== '伺服器未回應') b.textContent = '伺服器未回應';
-        b.className = 'tb-badge tb-badge--danger';
-      }
+      var ok = !!(res && res.ok);
+      $('#svcDot').className = 'tb-dot ' + (ok ? 'tb-dot--ok' : 'tb-dot--danger');
+      $('#svcText').textContent = ok ? '服務正常' : '服務異常';
+      $('#svc').title = ok ? '本機服務 127.0.0.1:' + res.port + '（v' + res.version + '）' : '';
+      if (ok && res.version) $('#ver').textContent = res.version;
+      if (ok && svcOk === false) refreshPkg(false);
+      svcOk = ok;
     }, function () {
-      var b = $('server-state');
-      if (b.textContent !== '伺服器未回應') b.textContent = '伺服器未回應';
-      b.className = 'tb-badge tb-badge--danger';
+      $('#svcDot').className = 'tb-dot tb-dot--danger'; $('#svcText').textContent = '服務已停止';
+      $('#svc').title = 'HLK Viewer 的本機服務沒有回應，請重新啟動';
+      svcOk = false;
     });
   }
-  // Hub 嵌入時頂部列已被 .tb-hide-embedded 隱藏，跳過輪詢（與 Build Runner 一致）
-  if (document.documentElement.dataset.embedded !== '1') {
-    setInterval(pollServer, 3000);
-    pollServer();
-  }
-  getJson('/api/pkg').then(function (res) {
-    var r = res.result || {};
-    if (r.state === 'ready') applyPkg(r);
-    else if (r.state === 'loading') { setOpenUi(true, false); pollPkg(); }
-  });
+  pollServer(); setInterval(pollServer, 5000);
+
+  /* 啟動 */
+  show('v-empty');
+  loadRecent();
+  refreshPkg(false).catch(function () { /* pollServer 會顯示斷線 */ });
+  TbIcons.render(document);
 })();

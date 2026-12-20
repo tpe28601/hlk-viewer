@@ -10,6 +10,7 @@
 import os
 import re
 import html as H
+from urllib.parse import quote
 from datetime import datetime, timedelta, timezone
 from xml.etree import ElementTree as ET
 
@@ -418,15 +419,42 @@ def convert_wtl_file(src, outdir):
     return dst
 
 
-def export_logs(pkg, items, outdir, progress=None):
+def new_export_dir(parent, stem):
+    """在 parent 底下建一個新的匯出資料夾「<stem>_<YYYYmmdd-HHMM>」，同名就加 -2、-3…。
+    匯出一律寫進新資料夾，不會覆蓋原有檔案。回傳完整路徑。"""
+    stem = _sanitize(stem or 'HLK')[:80]
+    base = '%s_%s' % (stem, datetime.now().strftime('%Y%m%d-%H%M'))
+    os.makedirs(parent, exist_ok=True)
+    for k in range(1, 1000):
+        name = base if k == 1 else '%s-%d' % (base, k)
+        d = os.path.join(parent, name)
+        try:
+            os.mkdir(d)
+            return d
+        except FileExistsError:
+            continue
+    raise OSError('同名資料夾過多，請換一個輸出位置')
+
+
+EXPORT_TITLES = {'te': 'HLK Log 匯出索引（Te.wtl → .htm）', 'all': 'HLK Log 匯出索引（所有 Log）'}
+
+
+def export_logs(pkg, items, outdir, progress=None, cancel=None, mode=None):
     """items: [{test_name, test_status, log_name, log_id, task, out_name?, out_ext?}]
-    回傳 (成功數, 錯誤清單, index.html 路徑)"""
+    outdir 應該是新建的空資料夾（見 new_export_dir）；檔名不分大小寫比對，重複自動加 (2)、(3)…，
+    資料夾裡原本就有的同名檔也不覆蓋。cancel 是 threading.Event，設定後在下一份之前停下，
+    已完成的照樣寫進索引頁。回傳 (成功數, 錯誤清單, index.html 路徑)"""
     os.makedirs(outdir, exist_ok=True)
-    used = set()
+    used = set(n.lower() for n in os.listdir(outdir))
+    used.add('index.html')
     rows = []
     errors = []
     done = 0
+    stopped = False
     for i, it in enumerate(items, 1):
+        if cancel is not None and cancel.is_set():
+            stopped = True
+            break
         if progress:
             progress(i, len(items), it['log_name'])
         try:
@@ -440,27 +468,34 @@ def export_logs(pkg, items, outdir, progress=None):
                 base = '%03d_%s__%s' % (i, _sanitize(it['test_name']), _sanitize(it['log_name']))
             fname = base + ext
             n = 2
-            while fname in used:
+            while fname.lower() in used:          # Windows 檔名不分大小寫
                 fname = '%s (%d)%s' % (base, n, ext)
                 n += 1
-            used.add(fname)
-            with open(os.path.join(outdir, fname), 'wb') as f:
+            used.add(fname.lower())
+            with open(os.path.join(outdir, fname), 'xb') as f:
                 f.write(out)
-            conv = 'HTML' if ext in ('.html', '.htm') else '原始檔'
             st = it.get('test_status')
             badge = ('<span style="color:#145a1e;font-weight:bold">PASS</span>' if st == 1 else
                      '<span style="color:#b00000;font-weight:bold">FAIL</span>' if st == 2 else '—')
-            rows.append('<tr><td>%s</td><td><a href="%s">%s</a></td><td>%s</td><td>%s</td></tr>' % (
-                badge, H.escape(fname), H.escape(fname),
-                H.escape(it['test_name']), len(data)))
+            rows.append('<tr><td>%s</td><td><a href="%s">%s</a></td><td>%s</td><td>%s</td><td>%s</td></tr>' % (
+                badge, H.escape(quote(fname)), H.escape(fname),
+                H.escape(it['test_name']), H.escape(it.get('log_name') or ''), len(data)))
             done += 1
         except Exception as e:
             errors.append('%s: %s' % (it.get('test_name'), e))
-    idx = ['<h1 style="text-align:left">HLK Log 匯出索引 (Te.wtl → HTML)</h1>'
-           '<div class="note" style="text-align:left">來源：%s　產生：%s　共 %d 份</div>'
-           '<table><tr><th>結果</th><th>輸出檔案</th><th>測試側項</th><th>原始大小(B)</th></tr>%s</table>'
-           % (esc(pkg.name), datetime.now().strftime('%Y-%m-%d %H:%M:%S'), done, ''.join(rows))]
+    if mode is None:
+        mode = 'te' if items and all(it.get('out_name') for it in items) else 'all'
+    title = EXPORT_TITLES.get(mode, EXPORT_TITLES['all'])
+    note = '來源：%s　產生：%s　共 %d 份' % (esc(pkg.name), datetime.now().strftime('%Y-%m-%d %H:%M:%S'), done)
+    if stopped:
+        note += '　（匯出中途取消，原本要匯出 %d 份）' % len(items)
+    if errors:
+        note += '　失敗 %d 份' % len(errors)
+    idx = ['<h1 style="text-align:left">%s</h1>'
+           '<div class="note" style="text-align:left">%s</div>'
+           '<table><tr><th>結果</th><th>輸出檔案</th><th>測試項</th><th>原始 Log</th><th>原始大小(B)</th></tr>%s</table>'
+           % (esc(title), note, ''.join(rows))]
     index_path = os.path.join(outdir, 'index.html')
     with open(index_path, 'w', encoding='utf-8') as f:
-        f.write(_page('HLK Log 匯出索引', ''.join(idx)))
+        f.write(_page(title, ''.join(idx)))
     return done, errors, index_path

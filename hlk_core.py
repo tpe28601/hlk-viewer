@@ -21,8 +21,10 @@ import os
 import re
 import sqlite3
 import hashlib
+import shutil
 import tempfile
 import threading
+import time
 import zipfile
 from xml.etree import ElementTree as ET
 
@@ -39,17 +41,120 @@ def _fmt_time(s):
     return (m.group(1) + ' ' + m.group(2)) if m else s
 
 
+CACHE_KEEP = 5            # 解壓縮快取保留最近開過的幾個檔案
+
+
+def cache_root():
+    return os.path.join(tempfile.gettempdir(), 'HLK_Viewer_Cache')
+
+
 def _cache_dir_for(path):
-    """依 path|size|mtime 產生可重用的解壓縮快取目錄（.hlkx coredata / .hlkp streamdata 共用）。"""
+    """依 path|size|mtime 產生可重用的解壓縮快取目錄（.hlkx coredata / .hlkp streamdata 共用）。
+    每次使用都更新目錄時間，prune_cache 依此留下最近用過的幾個。"""
     st = os.stat(path)
     key = hashlib.sha1(('%s|%d|%d' % (path, st.st_size, int(st.st_mtime))).encode('utf-8')).hexdigest()[:16]
-    d = os.path.join(tempfile.gettempdir(), 'HLK_Viewer_Cache', key)
+    d = os.path.join(cache_root(), key)
     os.makedirs(d, exist_ok=True)
+    try:
+        os.utime(d, None)
+    except OSError:
+        pass
     return d
 
 
+def cache_key_dir(path):
+    """不建立目錄，只算出 path 對應的快取目錄（檔案不存在回 None）。"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = hashlib.sha1(('%s|%d|%d' % (path, st.st_size, int(st.st_mtime))).encode('utf-8')).hexdigest()[:16]
+    return os.path.join(cache_root(), key)
+
+
+def prune_cache(keep=CACHE_KEEP, protect=(), remove_all=False):
+    """刪掉較舊的快取目錄，只留最近用過的 keep 個；protect 內的目錄（目前開著的檔）一律保留。
+    remove_all=True 時除了 protect 全刪。刪不掉（檔案使用中）就跳過。回傳 (刪掉幾個, 釋放位元組)。"""
+    root = cache_root()
+    if not os.path.isdir(root):
+        return 0, 0
+    keep_set = set(os.path.normcase(os.path.abspath(p)) for p in protect if p)
+    dirs = []
+    for name in os.listdir(root):
+        d = os.path.join(root, name)
+        if not os.path.isdir(d):
+            continue
+        try:
+            dirs.append((os.path.getmtime(d), d))
+        except OSError:
+            continue
+    dirs.sort(reverse=True)
+    removed = freed = 0
+    kept = 0
+    for _, d in dirs:
+        if os.path.normcase(os.path.abspath(d)) in keep_set:
+            continue
+        if not remove_all and kept < keep:
+            kept += 1
+            continue
+        size = 0
+        for base, _, files in os.walk(d):
+            for fn in files:
+                try:
+                    size += os.path.getsize(os.path.join(base, fn))
+                except OSError:
+                    pass
+        shutil.rmtree(d, ignore_errors=True)
+        if not os.path.exists(d):
+            removed += 1
+            freed += size
+    return removed, freed
+
+
+def _extract_member(zf, member, dest):
+    """把 zip 成員解到 dest：先寫同資料夾的隨機暫存檔再換名，
+    網頁版和視窗版同時開同一個檔時不會寫進同一個 .tmp。"""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dest), prefix=os.path.basename(dest) + '.', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'wb') as dst, zf.open(member) as src:
+            shutil.copyfileobj(src, dst, 1 << 20)
+        try:
+            os.replace(tmp, dest)
+        except OSError:
+            # 另一邊已經解好並開著（Windows 不能覆蓋使用中的檔）：用它的就好
+            if not (os.path.exists(dest) and os.path.getsize(dest) > 0):
+                raise
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def friendly_error(e):
+    """把開檔／讀檔的例外換成看得懂的中文說明（不帶 traceback）。"""
+    if isinstance(e, zipfile.BadZipFile):
+        return '這不是有效的 HLK 檔（無法當成 ZIP 讀取），檔案可能損毀或還沒複製完。'
+    if isinstance(e, KeyError) and '_rels/.rels' in str(e):
+        return '檔案裡沒有 _rels/.rels，看起來不是 HLK 結果檔或專案檔。'
+    if isinstance(e, sqlite3.DatabaseError):
+        return '檔案裡的資料庫無法讀取（可能損毀）：%s' % e
+    if isinstance(e, PermissionError):
+        return '沒有權限讀取檔案，或檔案正被其他程式鎖住。'
+    if isinstance(e, FileNotFoundError):
+        return '找不到檔案：%s' % (e.filename or e)
+    if isinstance(e, OSError):
+        return '無法讀取檔案：%s' % (e.strerror or e)
+    if isinstance(e, ET.ParseError):
+        return '檔案裡的 XML 格式錯誤：%s' % e
+    if isinstance(e, ValueError):
+        return str(e)
+    return '無法開啟檔案（%s）：%s' % (type(e).__name__, e)
+
+
 class HlkPackage(object):
-    """載入一个 .hlk/.hlkx 檔, 提供側項(測試)清單、log 清單與 log 內容讀取。"""
+    """載入一个 .hlk/.hlkx 檔, 提供測試項(測試)清單、log 清單與 log 內容讀取。"""
 
     def __init__(self, path, progress=None):
         self.path = path
@@ -60,21 +165,20 @@ class HlkPackage(object):
         self.tests = []           # [{test_id, name, tstatus, cls, desc, rid, rstatus, start, end, machine, features:[..], logs:[..]}]
         self._progress = progress or (lambda s: None)
 
+        self._core = self._stream = None
+        self._lock = threading.Lock()
         zf = zipfile.ZipFile(path)
         self._zip = zf
-        rels = self._parse_rels(zf)
-
-        self._parse_packageinfo(rels)
-
-        cache = self._cache_dir()
-        core_path = self._extract_sqlite(rels, 'coredata', cache, 'coredata.db')
-        stream_path = self._extract_sqlite(rels, 'streamdata', cache, 'streamdata.db')
-        # check_same_thread=False：匯出/預覽在背景執行緒讀 log
-        self._core = sqlite3.connect(core_path, check_same_thread=False)
-        self._core.row_factory = sqlite3.Row
-        self._stream = sqlite3.connect(stream_path, check_same_thread=False)
-        self._lock = threading.Lock()
         try:
+            rels = self._parse_rels(zf)
+            self._parse_packageinfo(rels)
+            cache = self._cache_dir()
+            core_path = self._extract_sqlite(rels, 'coredata', cache, 'coredata.db')
+            stream_path = self._extract_sqlite(rels, 'streamdata', cache, 'streamdata.db')
+            # check_same_thread=False：匯出/預覽在背景執行緒讀 log
+            self._core = sqlite3.connect(core_path, check_same_thread=False)
+            self._core.row_factory = sqlite3.Row
+            self._stream = sqlite3.connect(stream_path, check_same_thread=False)
             self._build_model()
         except Exception:
             self.close()                       # 開檔失敗不要泄漏 zip/sqlite 句柄（Windows 檔鎖）
@@ -132,14 +236,7 @@ class HlkPackage(object):
             if magic != SQLITE_MAGIC:
                 continue
             self._progress('解壓縮 %s …（檔較大，約需數秒）' % kind)
-            tmp = dest + '.tmp'
-            with self._zip.open(member) as src, open(tmp, 'wb') as dst:
-                while True:
-                    chunk = src.read(1 << 20)
-                    if not chunk:
-                        break
-                    dst.write(chunk)
-            os.replace(tmp, dest)
+            _extract_member(self._zip, member, dest)
             return dest
         raise ValueError('封裝中找不到 %s 的 SQLite 資料庫' % kind)
 
@@ -231,6 +328,8 @@ class HlkPackage(object):
         db.close() 需與 read_log 互斥, 否則進行中的預覽會操作到已關閉的連線。"""
         with self._lock:
             for db in (self._core, self._stream):
+                if db is None:
+                    continue
                 try:
                     db.close()
                 except Exception:
@@ -242,7 +341,7 @@ class HlkPackage(object):
 
     def read_log(self, log_id):
         """讀出 log 的原始位元組（.wtl 為 UTF-16 XML）。可在背景執行緒呼叫。"""
-        data = b''
+        parts = []
         with self._lock:
             rows = self._core.execute(
                 """SELECT sm.Position, sm.ChunkId FROM Relationship rel JOIN StreamMapping sm
@@ -252,8 +351,8 @@ class HlkPackage(object):
             for r in rows:
                 blob = self._stream.execute('SELECT Data FROM Chunk WHERE Id=?', (r['ChunkId'],)).fetchone()
                 if blob and blob[0]:
-                    data += blob[0]
-        return data
+                    parts.append(blob[0])
+        return b''.join(parts)
 
     def summary(self):
         n_all = len(self.tests)
@@ -267,12 +366,20 @@ class HlkPackage(object):
 
 # ---------------------------------------------------------------------- .hlkp
 _DOTNET_EPOCH = datetime.datetime(1, 1, 1)
+_FILETIME_EPOCH = datetime.datetime(1601, 1, 1)
 
 
 def _ticks_to_time(ts):
-    """.NET DateTime ticks（epoch 0001-01-01, 控制端記錄的原生時間）-> 'YYYY-MM-DD HH:MM:SS'。"""
+    """100ns ticks -> 'YYYY-MM-DD HH:MM:SS'。
+
+    .NET DateTime.Ticks 從 0001-01-01 起算；Windows FILETIME（ToFileTime）從 1601-01-01 起算。
+    兩種都看過，所以先當 .NET ticks 算，算出來早於 1900 年就改用 1601 起算。"""
     try:
-        return (_DOTNET_EPOCH + datetime.timedelta(microseconds=int(ts) / 10)).strftime('%Y-%m-%d %H:%M:%S')
+        delta = datetime.timedelta(microseconds=int(ts) / 10)
+        dt = _DOTNET_EPOCH + delta
+        if dt.year < 1900:
+            dt = _FILETIME_EPOCH + delta
+        return dt.strftime('%Y-%m-%d %H:%M:%S')
     except (TypeError, ValueError, OverflowError, OSError):
         return ''
 
@@ -444,6 +551,13 @@ class HlkProject(object):
                             'bugcheck': self._bugcheck(d)})
             out.sort(key=lambda r: r['time'], reverse=True)
             truncated = len(out) > self.CAP_RUNS
+            # 統計用完整清單算，不受 CAP 截斷影響
+            self._runs_stats = {
+                'total': len(out),
+                'pass': sum(1 for r in out if r['status'] == 'Passed'),
+                'fail': sum(1 for r in out if r['status'] in ('Failed', 'Fail')),
+                'bugcheck': sum(1 for r in out if r['bugcheck']),
+                'targets': len(set(r['target'] for r in out if r['target']))}
             self._runs_cache = (out[:self.CAP_RUNS], truncated)
         return self._runs_cache
 
@@ -524,6 +638,7 @@ class HlkProject(object):
                 e.pop('_ts', None)
             out.sort(key=lambda r: r['time'], reverse=True)
             truncated = len(out) > self.CAP_ERRORS
+            self._errors_total = len(out)
             self._errors_cache = (out[:self.CAP_ERRORS], truncated)
         return self._errors_cache
 
@@ -540,14 +655,7 @@ class HlkProject(object):
                     with self._zip.open(member) as f:
                         if f.read(16) != SQLITE_MAGIC:
                             continue
-                    tmp = dest + '.tmp'
-                    with self._zip.open(member) as src, open(tmp, 'wb') as dst:
-                        while True:
-                            blk = src.read(1 << 20)
-                            if not blk:
-                                break
-                            dst.write(blk)
-                    os.replace(tmp, dest)
+                    _extract_member(self._zip, member, dest)
                     found = True
                     break
                 if not found:
@@ -605,10 +713,13 @@ class HlkProject(object):
 
     # ------------------------------------------------------------------ 彙總
     def summary(self):
-        runs, r_trunc = self.runs()
-        errors, e_trunc = self.errors()
-        npass = sum(1 for r in runs if r['status'] == 'Passed')
-        nfail = sum(1 for r in runs if r['status'] in ('Failed', 'Fail'))
-        return {'kind': 'project', 'total': len(runs), 'run': len(runs),
-                'pass': npass, 'fail': nfail, 'other': len(runs) - npass - nfail,
-                'errors': len(errors), 'truncated': bool(r_trunc or e_trunc)}
+        _, r_trunc = self.runs()
+        _, e_trunc = self.errors()
+        st = self._runs_stats
+        return {'kind': 'project', 'total': st['total'], 'run': st['total'],
+                'pass': st['pass'], 'fail': st['fail'],
+                'other': st['total'] - st['pass'] - st['fail'],
+                'bugcheck': st['bugcheck'], 'targets': st['targets'],
+                'errors': self._errors_total, 'truncated': bool(r_trunc or e_trunc),
+                'shownRuns': min(st['total'], self.CAP_RUNS),
+                'shownErrors': min(self._errors_total, self.CAP_ERRORS)}

@@ -3,12 +3,12 @@
   "kind": "tool",
   "id": "hlk-viewer",
   "name": "HLK Viewer",
-  "version": "1.2.11",
-  "description": "Windows HLK 結果檢視：.hlkx test config 與 Te.wtl / HTA log 解析、彙總報表匯出 HTML（GUI + Web）",
+  "version": "1.3.0",
+  "description": "Windows HLK 結果檢視：.hlkx／.hlkp／.wtl 的 PASS／FAIL、Log 預覽與匯出（網頁版＋舊視窗版）",
   "runtime": { "kind": "powershell", "min": "5.1" },
   "web": { "entry": "HLK-Web.ps1", "defaultPort": 8780, "health": "/api/health" },
   "cli": { "entry": "Launch-HLK.ps1", "menu": false, "json": false },
   "requires": ["python"],
   "dataDir": "%LOCALAPPDATA%/DevToolbox/hlk-viewer",
-  "uiKit": "3.4.0"
+  "uiKit": "4.0.1"
 }

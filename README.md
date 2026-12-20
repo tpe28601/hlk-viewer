@@ -11,7 +11,7 @@
 - 列出所有測試項的 PASS／FAIL，可以篩選、搜尋和排序。
 - 把 `Te.wtl` 轉成和 HLK Manager 相同形式的 Complete Report，可以預覽或匯出 `.htm`。
 - 批次匯出 log，附索引頁；清單可以匯出成 Excel。
-- 網頁版也能開 `.hlkp` 專案檔和單一 `.wtl`。
+- 也能開 `.hlkp` 專案檔（執行紀錄、錯誤、Log 串流）和單一 `.wtl`。
 - 只讀取結果檔，不會修改它。
 
 ## 需求
@@ -29,11 +29,12 @@
 
 | 想做的事 | 執行 |
 | --- | --- |
-| 開桌面版 | `Run-HLK-Viewer.bat` |
-| 開網頁版（預設 port 8780） | `py hlk_web.py --open-browser` |
-| 批次匯出 | `py hlk_viewer.pyw --cli-export-all "result.hlkx" "C:\out"` |
+| 開網頁版（預設 port 8780） | `Run-HLK-Viewer.bat`，或把檔案拖到它上面 |
+| 開舊的視窗版 | `powershell -File Launch-HLK.ps1 -Gui` |
+| 每個測試項的 Te.wtl 轉 `.htm` | `py hlk_cli.py --cli-export-all "result.hlkx" "C:\out"` |
+| 所有 Log 轉 HTML | `py hlk_cli.py --cli-export-all-logs "result.hlkx" "C:\out"` |
 
-開啟 `.hlkx` 後，把狀態改成 FAIL，再點測試項預覽 log。
+開啟 `.hlkx` 後，點 FAIL 的統計數字，再點測試項看細節、預覽 Te.wtl。匯出一律建新資料夾，不會覆蓋原有檔案。
 
 ## 文件
 
@@ -42,7 +43,7 @@
 
 ## 資料存放位置
 
-`%LOCALAPPDATA%\DevToolbox\hlk-viewer\`，包含網頁版匯出的檔案。解出的資料庫快取在 `%TEMP%\HLK_Viewer_Cache\`。可以用環境變數 `DEVTOOLBOX_DATA` 或 `--data-dir` 換位置。
+`%LOCALAPPDATA%\DevToolbox\hlk-viewer\`，包含網頁版預設的匯出位置和「最近開過」清單。解出的資料庫快取在 `%TEMP%\HLK_Viewer_Cache\`，只留最近 5 個檔案，也可以從 ⋯ 選單清除。可以用環境變數 `DEVTOOLBOX_DATA` 或 `--data-dir` 換位置。
 
 ## 開發與測試
 
@@ -50,6 +51,7 @@
 
 ```powershell
 py -3 tests\make_fixture.py
+py -3 -m unittest discover -s tests -v
 ```
 
 ## 授權

@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""免第三方套件的 XLSX 產生器：HLK 側項結果報表（含 PASS/FAIL 填色、凍結窗格、自動篩選）。"""
+"""免第三方套件的 XLSX 產生器：HLK 測試項結果報表（含 PASS/FAIL 填色、凍結窗格、自動篩選）。"""
 
 import re
 import zipfile
 from datetime import datetime
 
-_SHEET = '側項結果'
+_SHEET = '測試項結果'
 _CTL = 'http://schemas.openxmlformats.org/package/2006/content-types'
 _REL = 'http://schemas.openxmlformats.org/package/2006/relationships'
 _NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
@@ -73,21 +73,21 @@ def _cell(row, col, value, style=ST_DEFAULT, num=False):
 
 def write_results_xlsx(path, info, rows):
     """info: dict(source/project/total/run/pass/fail/notrun)
-    rows: [(結果, 側項名稱, Feature, 機器, 開始, 結束, log數)]"""
+    rows: [(結果, 測試項名稱, Feature, 機器, 開始, 結束, log數)]"""
     HDR = 6                                     # 標題列所在列
     out = []
-    out.append('<row r="1">%s</row>' % _cell(1, 1, 'HLK 側項結果報表', ST_TITLE))
+    out.append('<row r="1">%s</row>' % _cell(1, 1, 'HLK 測試項結果報表', ST_TITLE))
     out.append('<row r="2">%s</row>' % _cell(2, 1, '來源檔案：%s' % info.get('source', '')))
     out.append('<row r="3">%s</row>' % _cell(
         3, 1, '專案：%s　產生時間：%s' % (info.get('project', ''),
                                           datetime.now().strftime('%Y-%m-%d %H:%M:%S'))))
     out.append('<row r="4">%s%s%s%s%s%s%s%s%s%s</row>' % (
-        _cell(4, 1, '側項總計', ST_BOLD), _cell(4, 2, info.get('total', 0), ST_BOLD, num=True),
+        _cell(4, 1, '測試項總計', ST_BOLD), _cell(4, 2, info.get('total', 0), ST_BOLD, num=True),
         _cell(4, 3, '已執行', ST_BOLD), _cell(4, 4, info.get('run', 0), ST_BOLD, num=True),
         _cell(4, 5, 'PASS', ST_PASS), _cell(4, 6, info.get('pass', 0), ST_PASS, num=True),
         _cell(4, 7, 'FAIL', ST_FAIL), _cell(4, 8, info.get('fail', 0), ST_FAIL, num=True),
         _cell(4, 9, '未執行', ST_BOLD), _cell(4, 10, info.get('notrun', 0), ST_BOLD, num=True)))
-    heads = ('結果', '測試側項', '所屬功能 (Feature)', '測試機器', '開始時間', '結束時間', 'Log 數')
+    heads = ('結果', '測試項', '所屬功能 (Feature)', '測試機器', '開始時間', '結束時間', 'Log 數')
     out.append('<row r="%d">%s</row>' % (
         HDR, ''.join(_cell(HDR, i + 1, h, ST_HEADER) for i, h in enumerate(heads))))
     r = HDR
