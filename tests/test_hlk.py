@@ -11,6 +11,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import threading
@@ -396,6 +397,44 @@ class WebApiTests(unittest.TestCase):
         finally:
             web.UPLOAD_KEEP_SEC = keep_sec
         self.assertFalse(os.path.exists(left))
+
+    def test_7_same_name_uploads_at_once_keep_both(self):
+        # 兩個同名檔都先送一半，確定兩邊都開始收了才送完
+        port = int(self.base.rsplit(':', 1)[1])
+        up = os.path.join(self.web.DATA_DIR, 'uploads')
+        bodies = [b'A' * 4000, b'B' * 4000]
+        socks = []
+        try:
+            for body in bodies:
+                s = socket.create_connection(('127.0.0.1', port), timeout=10)
+                socks.append(s)
+                s.sendall(('POST /api/upload HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nX-Toolbox-Request: 1\r\n'
+                           'X-Filename: twin.wtl\r\nContent-Length: %d\r\nConnection: close\r\n\r\n'
+                           % (port, len(body))).encode('ascii') + body[:2000])
+            for _ in range(200):
+                if len([n for n in os.listdir(up) if n.startswith('twin.wtl.') and n.endswith('.part')]) == 2:
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail('uploads did not start')
+            paths = []
+            for s, body in zip(socks, bodies):
+                s.sendall(body[2000:])
+                data = b''
+                while True:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                paths.append(json.loads(data.split(b'\r\n\r\n', 1)[1].decode('utf-8'))['result']['path'])
+        finally:
+            for s in socks:
+                s.close()
+        self.assertNotEqual(paths[0], paths[1])
+        for path, body in zip(paths, bodies):
+            with open(path, 'rb') as f:
+                self.assertEqual(f.read(), body)
+        self.assertFalse([n for n in os.listdir(up) if n.endswith('.part')])
 
 
 if __name__ == '__main__':

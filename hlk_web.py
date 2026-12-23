@@ -89,6 +89,7 @@ LOAD = {'state': 'idle', 'error': '', 'path': '', 'failed': None}   # idle|loadi
 LOAD_SEQ = [0]                         # 開檔次數（前端用來分辨這次失敗是不是新的）
 RECENT_LOCK = threading.Lock()
 PENDING_LOCK = threading.Lock()
+UPLOAD_NAME_LOCK = threading.Lock()    # 決定上傳檔名到改名完成之間
 PENDING_UPLOADS = {}                   # 上傳完還沒開啟的檔案 {normcase 路徑: 完成時間 (monotonic)}
 EXPORT_CANCEL = threading.Event()
 EXPORT = {'state': 'idle'}             # idle|running|done|error (+ job fields)
@@ -981,10 +982,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_err('SAVE_FAILED', '無法建立 uploads 資料夾：%s'
                                   % getattr(exc, 'strerror', exc), 500)
         stem = os.path.splitext(name)[0]
-        dest, n = os.path.join(up_dir, name), 1
-        while os.path.exists(dest):           # 同名不覆蓋: name-1.hlkx …
-            dest = os.path.join(up_dir, '%s-%d%s' % (stem, n, ext))
-            n += 1
+        dest = None                           # 收完才決定檔名
         # 暫存檔名帶隨機後綴: 並發上傳同檔名時不會寫進同一 .part
         try:
             fd, part = tempfile.mkstemp(dir=up_dir, prefix=name + '.', suffix='.part')
@@ -1007,10 +1005,17 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
                 return self._send_err('PARTIAL', '上傳中斷（%d/%d bytes）' % (got, length), 400)
-            mark_upload(dest, True)           # 改名前先登記，別讓清理搶先刪掉
-            os.replace(part, dest)
+            with UPLOAD_NAME_LOCK:            # 挑檔名到改名要一次做完，同時上傳的同名檔才不會互蓋
+                target, n = os.path.join(up_dir, name), 1
+                while os.path.exists(target):  # 同名不覆蓋: name-1.hlkx …
+                    target = os.path.join(up_dir, '%s-%d%s' % (stem, n, ext))
+                    n += 1
+                dest = target
+                mark_upload(dest, True)       # 改名前先登記，別讓清理搶先刪掉
+                os.replace(part, dest)
         except OSError as exc:
-            mark_upload(dest, False)
+            if dest:
+                mark_upload(dest, False)
             try:
                 os.remove(part)
             except OSError:
