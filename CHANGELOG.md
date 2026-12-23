@@ -1,5 +1,9 @@
 # Changelog — HLK Viewer
 
+## [Unreleased]
+
+- 讓工具在 Hub 裡用自己的瀏覽器執行緒（回應加 `Origin-Agent-Cluster: ?1`）：別的工具忙碌時，這個工具和 Hub 不會跟著停住。
+
 ## v1.3.0 (2026-12-23)
 
 介面改用 ui-kit 4.0.1，並修正程式檢查找到的 16 個問題。
